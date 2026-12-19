@@ -5,20 +5,19 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "advancedjei.refmap.json",
   "mixins": [
+    "crafting.FurnaceMenuAccessor",
+    "crafting.ResultSlotAccessor"
   ],
   "client": [
-    "RecipeGuiLayoutsAccessor",
-    "RecipeBookmarkButtonAccessor",
-    "RecipeBookmarkButtonMixin",
-    "RecipeTransferButtonMixin",
-    "RecipeTransferUtilMixin",
-    "RecipeLayoutWithButtonsMixin",
-    "FocusInputHandlerMixin",
-    "BookmarkInputHandlerMixin",
-    "IngredientBookmarkElementMixin",
-    "RecipeBookmarkElementMixin",
-    "IngredientElementMixin",
-    "IngredientGridUserInputHandlerMixin"
+    "jei.gui.config.JeiConfigGuiPluginMixin",
+    "jei.gui.overlay.bookmarks.BookmarkOverlayMixin",
+    "jei.library.transfer.BasicRecipeTransferHandlerAccessor",
+    "jei.gui.bookmarks.BookmarkListMixin",
+    "jei.gui.overlay.ingredients.IngredientListRendererMixin",
+    "jei.gui.overlay.ingredients.ChessSidebarMixin",
+    "jei.gui.overlay.ingredients.ChessGridMixin",
+    "jei.gui.input.JeiInputSceneMixin",
+    "jei.gui.recipes.lookups.IngredientLookupStateServiceMixin"
   ],
   "injectors": {
     "defaultRequire": 1
