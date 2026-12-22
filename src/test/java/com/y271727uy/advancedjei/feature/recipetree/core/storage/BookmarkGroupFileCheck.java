@@ -1,4 +1,4 @@
-package com.y271727uy.advancedjei.feature.recipetree.core;
+package com.y271727uy.advancedjei.feature.recipetree.core.storage;
 
 import java.nio.file.Files;
 import java.nio.file.Path;

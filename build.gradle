@@ -60,6 +60,7 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 legacyForge {
     // Specify the version of MinecraftForge to use.
     version = project.minecraft_version + '-' + project.forge_version
+    addModdingDependenciesTo(sourceSets.test)
 
     parchment {
         mappingsVersion = project.parchment_mappings_version
@@ -136,6 +137,8 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 configurations {
     runtimeClasspath.extendsFrom localRuntime
+    testCompileOnly.extendsFrom compileOnly
+    testRuntimeClasspath.extendsFrom localRuntime
 }
 obfuscation {
     createRemappingConfiguration(configurations.localRuntime)
