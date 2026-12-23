@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.server;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.util.ToolWear;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.AdvancedJEI;
 import net.minecraft.server.level.ServerPlayer;
@@ -66,7 +67,7 @@ public final class CraftTasks {
             || !TreeAmounts.validOrder(request.target()) || request.nodes().isEmpty()
             || (queue != null && (queue.size() >= CraftNetwork.MAX_QUEUE
                 || queue.stream().anyMatch(task -> task.request.id() == request.id())))) {
-            reply(player, request.id(), 0, false);
+            reply(player, request.id(), 0, CraftStop.REFUSED);
             return;
         }
         TASKS.computeIfAbsent(player.getUUID(), key -> new ArrayDeque<>()).addLast(new CraftTasks(player, request));
@@ -98,52 +99,60 @@ public final class CraftTasks {
         long slice = Math.min(WORK_NANOS, Math.max(250_000L, remainingTickBudget / Math.max(1, TASKS.size())));
         long startNanos = System.nanoTime();
         CraftTasks task = queue.getFirst();
-        boolean ok;
+        CraftStop stop;
         try {
-            ok = task.run(player, startNanos + slice);
+            stop = task.run(player, startNanos + slice);
         } catch (RuntimeException error) {
             LOG.warn("Stopping automatic crafting for {}", player.getUUID(), error);
-            ok = false;
+            stop = CraftStop.ERROR;
         } finally {
             remainingTickBudget -= Math.max(0L, System.nanoTime() - startNanos);
         }
-        if (!ok || (task.planner.ready() && task.planner.operations.isEmpty())) {
+        if (stop != CraftStop.DONE || (task.planner.ready() && task.planner.operations.isEmpty())) {
             queue.removeFirst().close();
             if (queue.isEmpty()) TASKS.remove(player.getUUID());
             player.containerMenu.broadcastChanges();
-            reply(player, task.request.id(), task.produced, ok);
+            reply(player, task.request.id(), task.produced, stop);
         }
     }
 
-    private boolean run(ServerPlayer player, long deadline) {
+    // DONE also means that there is more to do in the next tick.
+    private CraftStop run(ServerPlayer player, long deadline) {
+        boolean again = false;
         do {
-            if (!ENABLED.get() || !player.isAlive() || player.isSpectator() || !menu.getCarried().isEmpty()
-                || player.containerMenu != menu || !menu.stillValid(player)) return false;
+            if (!ENABLED.get()) return CraftStop.REFUSED;
+            if (!player.isAlive() || player.isSpectator()) return CraftStop.PLAYER;
+            if (player.containerMenu != menu || !menu.stillValid(player)) return CraftStop.MENU;
+            if (!menu.getCarried().isEmpty()) return CraftStop.CURSOR;
             if (planner == null) planner = new CraftPlanner(player, request);
             if (!planner.ready()) {
-                if (!planner.advance(player, deadline)) return false;
-                if (!planner.ready() || System.nanoTime() - deadline >= 0) return true;
+                if (!planner.advance(player, deadline)) return planner.stop();
+                if (!planner.ready() || System.nanoTime() - deadline >= 0) return CraftStop.DONE;
             }
             if (!started) {
                 if (!planner.inventoryUnchanged(player)) {
-                    if (++replans > 2) return false;
+                    if (++replans > 2) return CraftStop.INVENTORY_CHANGED;
                     planner = new CraftPlanner(player, request);
-                    return true;
+                    return CraftStop.DONE;
                 }
                 started = true;
             }
             var op = planner.operations.peek();
             if (op == null) break;
-            if (player.serverLevel().getRecipeManager().byKey(op.recipe().getId()).orElse(null) != op.recipe()) return false;
-            boolean combined = planner.station != null && op.times() > 1 && op.batchable() && COMBINED.get()
+            if (player.serverLevel().getRecipeManager().byKey(op.recipe().getId()).orElse(null) != op.recipe()) return CraftStop.RELOADED;
+            boolean tools = op.tools() != 0;
+            boolean combined = planner.station != null && (tools || op.times() > 1 && op.batchable()) && COMBINED.get()
                 && VanillaCraft.ordinary(menu, planner.station);
-            int count = planner.station == null ? 1 : combined ? VanillaCraft.combinedSize(player, op)
+            int count = planner.station == null || tools && !combined ? 1 : combined ? VanillaCraft.combinedSize(player, op)
                 : VanillaCraft.batchSize(player, menu, planner);
             int amount = planner.station == null ? machine.tick(player, menu, op)
-                : combined ? VanillaCraft.craftCombined(player, menu, planner.station, op, count)
+                : combined || tools ? VanillaCraft.craftCombined(player, menu, planner.station, op, count)
                 : VanillaCraft.craft(player, menu, planner.station, op, count);
-            if (amount < 0) return false;
+            if (amount < 0) return CraftStop.of(amount);
             if (amount == 0) break;
+            if (tools) count = amount / op.output().getCount();
+            // One more craft in this tick shows whether a new tool can be settled for many crafts at once.
+            again = tools && !again && op.inputs().stream().anyMatch(ToolWear::undecided);
             if (op.target()) produced += amount;
             if (op.times() > 1) {
                 planner.operations.remove();
@@ -151,14 +160,14 @@ public final class CraftTasks {
             } else {
                 for (int i = 0; i < count; i++) planner.operations.remove();
             }
-        } while (!planner.operations.isEmpty() && System.nanoTime() - deadline < 0);
-        return true;
+        } while (!planner.operations.isEmpty() && (again || System.nanoTime() - deadline < 0));
+        return CraftStop.DONE;
     }
 
     private void close() { if (planner != null) planner.cancel(); }
 
-    private static void reply(ServerPlayer player, int id, long produced, boolean ok) {
-        CraftNetwork.CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CraftNetwork.Result(id, produced, ok));
+    private static void reply(ServerPlayer player, int id, long produced, CraftStop stop) {
+        CraftNetwork.CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CraftNetwork.Result(id, produced, stop));
     }
 
     @SubscribeEvent

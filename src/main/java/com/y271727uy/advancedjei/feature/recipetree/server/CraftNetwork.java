@@ -13,8 +13,8 @@ import java.util.List;
 
 public final class CraftNetwork {
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-        new ResourceLocation(AdvancedJEI.MODID, "craft"), () -> "4",
-        NetworkRegistry.acceptMissingOr("4"), NetworkRegistry.acceptMissingOr("4"));
+        new ResourceLocation(AdvancedJEI.MODID, "craft"), () -> "5",
+        NetworkRegistry.acceptMissingOr("5"), NetworkRegistry.acceptMissingOr("5"));
 
     public static final int MAX_QUEUE = 8;
     public static final int MAX_NODES = 384;
@@ -58,7 +58,7 @@ public final class CraftNetwork {
         }
     }
     public record Cancel(int id) {}
-    public record Result(int id, long produced, boolean success) {}
+    public record Result(int id, long produced, CraftStop stop) {}
 
     public static void register() {
         CHANNEL.messageBuilder(Request.class, 0, NetworkDirection.PLAY_TO_SERVER)
@@ -68,8 +68,11 @@ public final class CraftNetwork {
             .encoder((msg, buf) -> buf.writeInt(msg.id())).decoder(buf -> new Cancel(buf.readInt()))
             .consumerMainThread((msg, ctx) -> CraftTasks.cancel(ctx.get().getSender(), msg.id())).add();
         CHANNEL.messageBuilder(Result.class, 2, NetworkDirection.PLAY_TO_CLIENT)
-            .encoder((msg, buf) -> buf.writeInt(msg.id()).writeLong(msg.produced()).writeBoolean(msg.success()))
-            .decoder(buf -> new Result(buf.readInt(), buf.readLong(), buf.readBoolean()))
+            .encoder((msg, buf) -> {
+                buf.writeInt(msg.id()).writeLong(msg.produced());
+                buf.writeEnum(msg.stop());
+            })
+            .decoder(buf -> new Result(buf.readInt(), buf.readLong(), buf.readEnum(CraftStop.class)))
             .consumerMainThread((msg, ctx) -> RecipeTreeTransfer.receive(msg)).add();
     }
 }

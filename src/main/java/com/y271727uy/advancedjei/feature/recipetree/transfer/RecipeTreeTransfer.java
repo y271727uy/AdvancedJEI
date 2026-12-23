@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.transfer;
 
+import com.y271727uy.advancedjei.feature.recipetree.server.CraftStop;
 import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.CraftStep;
@@ -135,8 +136,9 @@ public final class RecipeTreeTransfer {
         if (queued.isEmpty()) serverMenu = null;
         TreeInventory.refreshInventory();
         RecipeTreeFavorites.refreshNow();
-        if (!result.success()) {
-            missingMessage = Component.translatable("advancedjei.chain.server_failed", result.produced());
+        if (result.stop() != CraftStop.DONE) {
+            missingMessage = Component.translatable("advancedjei.chain.server_failed", result.produced(),
+                Component.translatable(result.stop().key()));
             showFailure();
         }
     }

@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.server;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.util.ToolWear;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -68,6 +69,17 @@ final class ServerInventory {
             }
         }
         return target.getItem().getCount() == count && ItemStack.isSameItemSameTags(target.getItem(), wanted);
+    }
+
+    /** The most worn item that is the same as {@code wanted} apart from that, or null. */
+    static ItemStack tool(ServerPlayer player, ItemStack wanted, boolean sameWear) {
+        ItemStack best = null;
+        for (ItemStack stack : snapshot(player)) {
+            if (!stack.is(wanted.getItem()) || !ToolWear.same(stack, wanted)
+                || sameWear && stack.getDamageValue() != wanted.getDamageValue()) continue;
+            if (best == null || stack.getDamageValue() > best.getDamageValue()) best = stack;
+        }
+        return best == null ? null : best.copyWithCount(1);
     }
 
     static long count(ServerPlayer player, ItemStack wanted) {

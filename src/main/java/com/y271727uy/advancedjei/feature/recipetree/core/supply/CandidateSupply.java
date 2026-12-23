@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.supply;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.tree.ToolUses;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeInput;
 import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
@@ -261,7 +263,9 @@ public final class CandidateSupply {
             for (int i = 0; i < altCount; i++) {
                 ItemStack alt = alternatives.get(i);
                 altKeys[i] = IngredientKeys.ingredientKey(alt);
-                long count = TreeMath.safeMultiply(alt.getCount(), crafts);
+                var wear = ToolUses.wear(recipe, alt);
+                long count = wear == null ? TreeMath.safeMultiply(alt.getCount(), crafts)
+                    : ToolUses.tools(wear, alt, alt.getCount(), PlannerAmount.of(crafts)).longValueSaturated();
                 altAmounts[i] = TreeStacks.mapAmount(alt, count);
             }
             boolean supplied = false;

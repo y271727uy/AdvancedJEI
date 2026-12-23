@@ -24,15 +24,20 @@ public final class TreeInventory {
 
     private static Map<String, MutableCost> playerInventory() {
         Map<String, MutableCost> result = new LinkedHashMap<>();
+        forEachStack(stack -> CostLedger.addSupply(result, stack, PlannerAmount.of(stack.getCount())));
+        return result;
+    }
+
+    public static void forEachStack(java.util.function.Consumer<ItemStack> action) {
         var player = net.minecraft.client.Minecraft.getInstance().player;
         if (player == null) {
-            return result;
+            return;
         }
         var inventory = player.getInventory();
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             ItemStack stack = inventory.getItem(i);
             if (!stack.isEmpty()) {
-                CostLedger.addSupply(result, stack, PlannerAmount.of(stack.getCount()));
+                action.accept(stack);
             }
         }
         // Items in the currently open container are also available to the
@@ -48,11 +53,10 @@ public final class TreeInventory {
                 }
                 ItemStack stack = slot.getItem();
                 if (!stack.isEmpty()) {
-                    CostLedger.addSupply(result, stack, PlannerAmount.of(stack.getCount()));
+                    action.accept(stack);
                 }
             }
         }
-        return result;
     }
 
     public static net.minecraft.world.inventory.AbstractContainerMenu activeMenu() {

@@ -37,6 +37,8 @@ public final class RecipeTree {
     private boolean craftingMode;
     private Analysis cachedAnalysis;
     private List<CraftStep> cachedCraftingSteps;
+    // Of the calculation in progress.
+    private ToolUses toolUses;
     private long cachedAnalysisTick = Long.MIN_VALUE;
     private Object cachedAnalysisMenu;
     private int analysisRevision;
@@ -358,12 +360,14 @@ public final class RecipeTree {
         resetProgress(root);
         resetAmounts(root);
         PlannerAmount rootUnits = batches.multiply(rootStack.getCount());
+        toolUses = new ToolUses();
         calculatePlan(root, rootUnits, totalCosts, totalRemainders);
 
         Map<String, MutableCost> missingCosts = new LinkedHashMap<>();
         Map<String, Long> inventoryAmounts = Map.of();
         if (craftingMode) {
             inventoryAmounts = TreeInventory.inventoryAmounts();
+            toolUses = new ToolUses();
             calculateProgress(root, rootUnits, TreeInventory.inventorySnapshot(), missingCosts);
         }
 
@@ -464,6 +468,8 @@ public final class RecipeTree {
             total = total.multiply(multiple.divide(total.gcd(multiple))).min(TreeAmounts.MAX);
         }
         for (RecipeTreeNode child : node.children) {
+            // Tools are not used up, so they cannot leave anything over.
+            if (ToolUses.wear(node.recipe, child.stack) != null) continue;
             total = idealBatch(child, total, amount.multiply(child.stack.getCount()));
         }
         return total;
@@ -500,7 +506,14 @@ public final class RecipeTree {
         PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, outputAmount)));
         node.crafts = crafts;
         for (RecipeTreeNode child : node.children) {
-            calculatePlan(child, crafts.multiply(child.stack.getCount()), costs, remainders);
+            var wear = ToolUses.wear(recipe, child.stack);
+            if (wear == null) {
+                calculatePlan(child, crafts.multiply(child.stack.getCount()), costs, remainders);
+                continue;
+            }
+            calculatePlan(child, toolUses.take(wear, child, crafts, stock -> {}), costs, remainders);
+            // One that another step already asked for is still in use here.
+            child.amount = child.amount.max(PlannerAmount.of(child.stack.getCount()));
         }
 
         PlannerAmount surplus = crafts.multiply(outputAmount).subtract(remaining);
@@ -546,7 +559,14 @@ public final class RecipeTree {
         PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, recipe.outputAmount(node.ingredientKey))));
         boolean childProgress = false;
         for (RecipeTreeNode child : node.children) {
-            calculateProgress(child, crafts.multiply(child.stack.getCount()), available, missingCosts);
+            var wear = ToolUses.wear(recipe, child.stack);
+            if (wear == null) {
+                calculateProgress(child, crafts.multiply(child.stack.getCount()), available, missingCosts);
+            } else {
+                PlannerAmount tools = toolUses.take(wear, child, crafts, found -> takeTools(child, available, found));
+                if (tools.isZero()) complete(child);
+                else calculateProgress(child, tools, available, missingCosts);
+            }
             childProgress |= child.progress != Progress.UNSTARTED;
         }
         if (node.progress == Progress.UNSTARTED && childProgress) {
@@ -558,6 +578,19 @@ public final class RecipeTree {
         }
         // Consume the requested product once, not once per matching output slot.
         CostLedger.consume(available, node.ingredientKey, TreeStacks.mapAmount(node.stack, remaining));
+    }
+
+    // From here on these tools are counted by their uses, so they must not be handed out as items as well.
+    private static void takeTools(RecipeTreeNode node, Map<String, MutableCost> available,
+                                  java.util.function.Consumer<ItemStack> found) {
+        Set<String> keys = new java.util.HashSet<>(node.explicitChoice ? List.of(node.ingredientKey) : node.alternativeKeys());
+        keys.add(node.ingredientKey);
+        keys.removeIf(key -> !available.containsKey(key));
+        if (keys.isEmpty()) return;
+        TreeInventory.forEachStack(stack -> {
+            if (keys.contains(IngredientKeys.ingredientKey(stack))) found.accept(stack);
+        });
+        keys.forEach(available::remove);
     }
 
     private final Map<String, RecipeTreeNode> chainNodes = new LinkedHashMap<>();

@@ -19,27 +19,29 @@ final class CookingMachine {
             && recipe.getIngredients().size() == 1;
     }
 
-    // -1 abort, 0 pending, positive actual output.
+    // Negative: a CraftStop. 0 pending, positive actual output.
     int tick(ServerPlayer player, AbstractContainerMenu menu, CraftPlanner.Operation op) {
-        if (!(op.recipe() instanceof AbstractCookingRecipe recipe) || !supports(menu, recipe)) return -1;
+        if (!(op.recipe() instanceof AbstractCookingRecipe recipe) || !supports(menu, recipe)) return CraftStop.UNSUPPORTED.code();
         Slot input = menu.getSlot(0);
         Slot result = menu.getSlot(2);
         ItemStack wanted = op.inputs().get(0);
-        if (!input.isActive() || !result.isActive()) return -1;
+        if (!input.isActive() || !result.isActive()) return CraftStop.UNSUPPORTED.code();
         if (waiting == 0) {
-            if (input.hasItem() || result.hasItem() || !input.mayPlace(wanted)) return -1;
+            if (input.hasItem() || result.hasItem()) return CraftStop.OCCUPIED.code();
+            if (!input.mayPlace(wanted)) return CraftStop.UNSUPPORTED.code();
             var level = player.serverLevel();
             var probe = new SimpleContainer(wanted.copy());
             if (level.getRecipeManager().getRecipeFor(
                 ((FurnaceMenuAccessor) menu).advancedjei$getRecipeType(), probe, level)
-                .filter(match -> match.getId().equals(recipe.getId())).isEmpty()) return -1;
-            if (!ServerInventory.fits(player, op.output()) || !ServerInventory.insertOne(player, input, wanted)) return -1;
+                .filter(match -> match.getId().equals(recipe.getId())).isEmpty()) return CraftStop.RECIPE_MISMATCH.code();
+            if (!ServerInventory.fits(player, op.output())) return CraftStop.NO_SPACE.code();
+            if (!ServerInventory.insertOne(player, input, wanted)) return CraftStop.INVENTORY_CHANGED.code();
             waiting = 1;
             return 0;
         }
-        if (++waiting > Math.max(1200, Math.min(12000L, 4L * recipe.getCookingTime()))) return -1;
-        if (!result.hasItem()) return ItemStack.matches(input.getItem(), wanted) ? 0 : -1;
-        if (input.hasItem() || !ItemStack.matches(result.getItem(), op.output())) return -1;
+        if (++waiting > Math.max(1200, Math.min(12000L, 4L * recipe.getCookingTime()))) return CraftStop.MACHINE_TIMEOUT.code();
+        if (!result.hasItem()) return ItemStack.matches(input.getItem(), wanted) ? 0 : CraftStop.OCCUPIED.code();
+        if (input.hasItem() || !ItemStack.matches(result.getItem(), op.output())) return CraftStop.OCCUPIED.code();
         waiting = 0;
         return VanillaCraft.take(player, menu, result, op.output());
     }

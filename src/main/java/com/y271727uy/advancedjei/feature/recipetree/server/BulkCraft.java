@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.server;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.util.ToolWear;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.BulkPlanner;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.GrowthLoops;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
@@ -13,7 +14,8 @@ import java.util.concurrent.*;
 import java.util.function.Predicate;
 
 // Translates recipes, tags and tree hints for BulkPlanner, then unrolls its answer into single crafts.
-// Recipes with remainders, tools or custom logic are left to the backtracking planner.
+// Tools are counted by the crafts they are good for. Recipes with other remainders or custom logic are left to the
+// backtracking planner.
 final class BulkCraft {
     interface Assembler {
         CraftPlanner.Operation assemble(Recipe<?> recipe, List<ItemStack> inputs, boolean target);
@@ -27,9 +29,13 @@ final class BulkCraft {
     private static final int MAX_PORTIONS = 32768;
     private static final CraftNetwork.Hint AUTO = new CraftNetwork.Hint(-1, -1, false);
 
-    // One distinct item and tag. Compared by identity.
+    // One distinct item and tag, or for tools their remaining uses whatever their wear. Compared by identity.
     private static final class Kind {
         final ItemStack stack;
+        final ToolWear wear;
+        // Tools which were ordered are goods, not to be used.
+        final boolean goods;
+        final long slot;
         final List<Batch> makers = new ArrayList<>();
         // Loops which need some of it in stock until they are done.
         final List<Batch> loops = new ArrayList<>();
@@ -37,7 +43,23 @@ final class BulkCraft {
         // While planning the order of crafts: includes what is set aside but not used yet.
         long present;
 
-        Kind(ItemStack stack) { this.stack = stack.copyWithCount(1); }
+        Kind(ItemStack stack, ToolWear wear, boolean goods) {
+            this.stack = stack.copyWithCount(1);
+            this.wear = wear;
+            this.goods = goods;
+            long uses = wear == null ? 1 : wear.uses(ToolWear.fresh(stack));
+            slot = uses == ToolWear.ENDLESS ? uses : uses * stack.getMaxStackSize();
+        }
+
+        boolean is(ItemStack other) {
+            return wear == null ? ItemStack.isSameItemSameTags(stack, other) : ToolWear.same(stack, other);
+        }
+
+        long amount(ItemStack item) {
+            if (wear == null) return item.getCount();
+            long uses = wear.uses(item);
+            return uses == ToolWear.ENDLESS ? uses : uses * item.getCount();
+        }
     }
 
     private record Route(Recipe<?> recipe, int node) {}
@@ -146,12 +168,12 @@ final class BulkCraft {
         for (ItemStack item : stock) {
             Kind kind = craft.kind(item);
             if (kind.held == 0) craft.stocked.add(kind);
-            kind.held += item.getCount();
+            kind.held = Math.min(ToolWear.ENDLESS, kind.held + kind.amount(item));
         }
         craft.stocked.sort(Comparator.comparing(kind -> kind.stack.hasTag()));
         int node = request.nodes().size() - 1;
         var recipe = level.getRecipeManager().byKey(request.nodes().get(node).recipe()).orElse(null);
-        var root = craft.recipe(new Route(recipe, craft.locked.get(node) ? node : -1));
+        var root = craft.root(new Route(recipe, craft.locked.get(node) ? node : -1));
         if (root == null) return null;
         var amounts = new LinkedHashMap<Kind, Long>();
         for (Kind kind : craft.stocked) amounts.put(kind, (long) kind.held);
@@ -233,8 +255,8 @@ final class BulkCraft {
 
     private Kind kind(ItemStack stack) {
         var known = kinds.computeIfAbsent(stack.getItem(), key -> new ArrayList<>(1));
-        for (Kind kind : known) if (ItemStack.isSameItemSameTags(kind.stack, stack)) return kind;
-        Kind kind = new Kind(stack);
+        for (Kind kind : known) if (!kind.goods && kind.is(stack)) return kind;
+        Kind kind = new Kind(stack, ToolWear.of(stack), false);
         known.add(kind);
         return kind;
     }
@@ -258,6 +280,18 @@ final class BulkCraft {
         return known.orElse(null);
     }
 
+    private BulkPlanner.Recipe<Kind> root(Route route) {
+        var recipe = recipe(route);
+        if (recipe == null || recipe.output().wear == null) return recipe;
+        ItemStack output = route.recipe().getResultItem(level.registryAccess());
+        Kind goods = new Kind(output, null, true);
+        kinds.get(output.getItem()).add(goods);
+        // Another id, since the same recipe may also have to make tools for this order.
+        var result = new BulkPlanner.Recipe<>((Object) List.of(recipe.id()), goods, output.getCount(), recipe.inputs());
+        sources.put(result, sources.get(recipe));
+        return result;
+    }
+
     private BulkPlanner.Recipe<Kind> build(Route route) {
         Recipe<?> recipe = route.recipe();
         if (!plain(recipe)) return null;
@@ -272,16 +306,22 @@ final class BulkCraft {
         int[] slots = new int[ingredients.size()];
         int[] amounts = new int[slots.length];
         for (int i = 0; i < slots.length; i++) {
-            Group group = group(ingredients.get(i), hints.get(i), route.node());
+            Group group = group(ingredients.get(i), hints.get(i), route.node(), recipe instanceof CraftingRecipe);
             Integer slot = groups.putIfAbsent(group, groups.size());
             slots[i] = slot == null ? groups.size() - 1 : slot;
             amounts[slots[i]]++;
+        }
+        // Two at a time need two tools, however many uses are left in one.
+        var tools = new HashSet<Kind>();
+        for (var group : groups.entrySet()) for (Kind kind : group.getKey().options()) {
+            if (kind.wear != null && (amounts[group.getValue()] > 1 || !tools.add(kind))) return null;
         }
         var inputs = new ArrayList<BulkPlanner.Input<Kind>>();
         for (Group group : groups.keySet()) {
             inputs.add(new BulkPlanner.Input<>(group.options(), amounts[inputs.size()], group));
         }
-        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), kind(output), output.getCount(), List.copyOf(inputs));
+        Kind made = kind(output);
+        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), made, (int) Math.min(Integer.MAX_VALUE, made.amount(output)), List.copyOf(inputs));
         sources.put(result, new Source(recipe, slots));
         return result;
     }
@@ -293,21 +333,21 @@ final class BulkCraft {
             || recipe.getClass() == ShapelessRecipe.class || recipe instanceof AbstractCookingRecipe);
     }
 
-    private static boolean consumed(ItemStack stack) {
+    static boolean consumed(ItemStack stack) {
         return !stack.isDamageableItem() && !stack.hasCraftingRemainingItem();
     }
 
-    private Group group(Ingredient ingredient, CraftNetwork.Hint hint, int node) {
+    private Group group(Ingredient ingredient, CraftNetwork.Hint hint, int node, boolean crafting) {
         var options = new LinkedHashSet<Kind>();
         for (Kind kind : stocked) {
-            if (accepts(ingredient, hint, kind.stack)) options.add(kind);
+            if (accepts(ingredient, hint, kind, crafting)) options.add(kind);
             else if (!consumed(kind.stack) && ingredient.test(kind.stack)) omitted = true;
         }
         var routes = new LinkedHashMap<Recipe<?>, Route>();
         if (hint.producer() >= 0 && hint.producer() < node) {
             level.getRecipeManager().byKey(request.nodes().get(hint.producer()).recipe())
                 .ifPresent(recipe -> offer(new Route(recipe, locked.get(hint.producer()) ? hint.producer() : -1),
-                    ingredient, hint, options, routes));
+                    ingredient, hint, crafting, options, routes));
         }
         if (!hint.fixed()) {
             int scanned = 0;
@@ -315,7 +355,7 @@ final class BulkCraft {
                 if (hint.item() >= 0 && hint.item() != Item.getId(candidate.getItem())) continue;
                 for (Recipe<?> recipe : index.producing(candidate.getItem())) {
                     if (++scanned > 256 || routes.size() >= 64) break outer;
-                    offer(new Route(recipe, -1), ingredient, hint, options, routes);
+                    offer(new Route(recipe, -1), ingredient, hint, crafting, options, routes);
                 }
             }
         }
@@ -324,11 +364,11 @@ final class BulkCraft {
         return new Group(List.copyOf(options), hint, ordered);
     }
 
-    private void offer(Route route, Ingredient ingredient, CraftNetwork.Hint hint, Set<Kind> options,
+    private void offer(Route route, Ingredient ingredient, CraftNetwork.Hint hint, boolean crafting, Set<Kind> options,
                        Map<Recipe<?>, Route> routes) {
         if (routes.containsKey(route.recipe()) || !supported.test(route.recipe())) return;
         ItemStack output = route.recipe().getResultItem(level.registryAccess());
-        if (output.isEmpty() || !plain(route.recipe()) || !accepts(ingredient, hint, output)) {
+        if (output.isEmpty() || !plain(route.recipe()) || !accepts(ingredient, hint, kind(output), crafting)) {
             // Unusual recipes may well produce something suitable once they are really assembled.
             omitted |= output.isEmpty() || !plain(route.recipe()) || !consumed(output);
             return;
@@ -337,8 +377,10 @@ final class BulkCraft {
         routes.put(route.recipe(), route);
     }
 
-    private static boolean accepts(Ingredient ingredient, CraftNetwork.Hint hint, ItemStack stack) {
-        return consumed(stack) && (hint.item() < 0 || hint.item() == Item.getId(stack.getItem())) && ingredient.test(stack);
+    // Only crafting hands tools back.
+    private static boolean accepts(Ingredient ingredient, CraftNetwork.Hint hint, Kind kind, boolean crafting) {
+        ItemStack stack = kind.stack;
+        return (consumed(stack) || crafting && kind.wear != null) && (hint.item() < 0 || hint.item() == Item.getId(stack.getItem())) && ingredient.test(stack);
     }
 
     private Deque<CraftPlanner.Operation> output;
@@ -412,7 +454,7 @@ final class BulkCraft {
     }
 
     private void store(Kind kind, long amount) {
-        int size = kind.stack.getMaxStackSize();
+        long size = kind.slot;
         long after = Math.addExact(kind.present, amount);
         slots += TreeMath.ceilDiv(after, size) - TreeMath.ceilDiv(kind.present, size);
         kind.present = after;
@@ -483,8 +525,8 @@ final class BulkCraft {
                 var inputs = new ArrayList<ItemStack>(used.length);
                 for (Kind kind : used) inputs.add(kind.stack.copy());
                 craft = assembler.assemble(source.recipe(), inputs, target);
-                if (craft == null || !craft.repeatable() || craft.output().getCount() != step.recipe().yield()
-                    || !ItemStack.isSameItemSameTags(craft.output(), batch.output.stack)) return null;
+                if (craft == null || !craft.repeatable() || batch.output.amount(craft.output()) < step.recipe().yield()
+                    || !batch.output.is(craft.output())) return null;
                 known.put(Arrays.asList(used), craft);
             }
             batch.crafts.add(new Run(craft, used, count));
