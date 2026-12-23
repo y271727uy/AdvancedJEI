@@ -21,7 +21,6 @@
   "advancedjei.chain.clear_grid": "Clear the crafting grid and cursor first.",
   "advancedjei.chain.queue_full": "Crafting queue full. Wait for a task to finish.",
   "advancedjei.chain.queued": "Queued. %s crafting tasks pending.",
-  "advancedjei.chain.limit": "Request at most %s target items at a time.",
   "advancedjei.chain.server_failed": "Task stopped after %s target items. Check materials, space, machine type and fuel.",
   "advancedjei.chain.failed": "Cannot start crafting. Check the crafting table, materials and chain steps.",
   "advancedjei.chain.create": "Shift+click to create an automatic group",

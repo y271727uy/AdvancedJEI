@@ -21,7 +21,6 @@
   "advancedjei.chain.clear_grid": "请先清空合成栏，并放下光标持有的物品",
   "advancedjei.chain.queue_full": "合成队列已满，请等待当前任务完成。",
   "advancedjei.chain.queued": "已加入合成队列，当前共 %s 个任务。",
-  "advancedjei.chain.limit": "单次合成上限为 %s 件目标产物。",
   "advancedjei.chain.server_failed": "合成任务已中止，已产出 %s 件目标物品。请检查材料、库存空间、设备类型及燃料。",
   "advancedjei.chain.failed": "无法启动合成任务，请检查合成设备、材料及配方链",
   "advancedjei.chain.create": "Shift+左键 新建自动配方组",

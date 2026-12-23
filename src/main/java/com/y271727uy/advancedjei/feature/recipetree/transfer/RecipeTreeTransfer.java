@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.transfer;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.CraftStep;
 import com.y271727uy.advancedjei.feature.recipetree.server.CraftNetwork;
 import com.y271727uy.advancedjei.feature.recipetree.server.CraftTasks;
@@ -103,15 +105,12 @@ public final class RecipeTreeTransfer {
             && minecraft.gameMode != null;
     }
 
-    private static boolean submitPlan(AbstractContainerMenu menu, CraftStation station, RecipeTree order, long requested) {
+    private static boolean submitPlan(AbstractContainerMenu menu, CraftStation station, RecipeTree order, PlannerAmount requested) {
         if (!menu.getCarried().isEmpty() || (station != null && !station.grid().isEmpty())) {
             missingMessage = Component.translatable("advancedjei.chain.clear_grid");
             return false;
         }
-        if (requested <= 0 || requested > CraftNetwork.MAX_TARGET) {
-            missingMessage = Component.translatable("advancedjei.chain.limit", CraftNetwork.MAX_TARGET);
-            return false;
-        }
+        if (requested.signum() <= 0) return false;
         if (serverMenu != null && serverMenu != menu) cancelQueue();
         if (queued.size() >= CraftNetwork.MAX_QUEUE) {
             missingMessage = Component.translatable("advancedjei.chain.queue_full");
@@ -120,7 +119,7 @@ public final class RecipeTreeTransfer {
         var nodes = CraftHints.collect(order);
         if (nodes.isEmpty()) return false;
         if (++sequence == 0) sequence++;
-        var request = new CraftNetwork.Request(sequence, menu.containerId, (int) requested, nodes);
+        var request = new CraftNetwork.Request(sequence, menu.containerId, TreeAmounts.order(requested), nodes);
         if (!request.fitsPacket()) return false;
         queued.add(sequence);
         serverMenu = menu;

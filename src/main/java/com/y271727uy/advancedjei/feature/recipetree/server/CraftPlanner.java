@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.server;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.plan.BulkPlanner;
 import net.minecraft.core.NonNullList;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.SimpleContainer;
@@ -12,14 +13,20 @@ import java.util.*;
 
 // Simulate against a private ledger. No inventory changes until the entire plan succeeds.
 final class CraftPlanner {
+    // The same craft {@code times} in a row. All inputs for that are in stock when it starts.
     record Operation(
         Recipe<?> recipe,
         List<ItemStack> inputs,
         ItemStack output,
         boolean target,
         boolean batchable,
-        boolean repeatable
+        boolean repeatable,
+        long times
     ) {
+        Operation times(long count) {
+            return new Operation(recipe, inputs, output, target, batchable, repeatable, count);
+        }
+
         boolean canCross(Operation other) {
             if (!other.batchable) return false;
             for (var input : inputs) {
@@ -29,7 +36,7 @@ final class CraftPlanner {
         }
 
         boolean sameBatch(Operation other) {
-            if (!batchable || !other.batchable || recipe != other.recipe || target != other.target
+            if (times != 1 || other.times != 1 || !batchable || !other.batchable || recipe != other.recipe || target != other.target
                 || inputs.size() != other.inputs.size() || !ItemStack.matches(output, other.output)) return false;
             for (int i = 0; i < inputs.size(); i++) {
                 if (!ItemStack.matches(inputs.get(i), other.inputs.get(i))) return false;
@@ -39,6 +46,8 @@ final class CraftPlanner {
     }
 
     private static final int MAX_OPERATIONS = 4096;
+    // Longer orders of ordinary recipes are better off with the whole-order planner, which combines crafts.
+    private static final int MAX_SINGLE_CRAFTS = 256;
     private static final CraftNetwork.Hint AUTO = new CraftNetwork.Hint(-1, -1, false);
 
     private final CraftNetwork.Request request;
@@ -48,12 +57,16 @@ final class CraftPlanner {
     private final List<ItemStack> stock = new ArrayList<>();
     private final Map<Item, List<ItemStack>> stockByItem = new IdentityHashMap<>();
     private final Deque<Frame> stack = new ArrayDeque<>();
-    private int remaining;
+    private long remaining;
     private final List<ItemStack> initialStock;
 
     // Deterministic hint fast path (GTNH NEI style: linear tree execution without backtracking).
     private boolean deterministicActive = true;
     private Recipe<?>[] hintRecipes;
+
+    // Whole-order planning by quantity. Orders it cannot settle go to the backtracking fallback.
+    private boolean bulkActive = true;
+    private BulkCraft bulk;
 
     // General backtracking fallback with local branch-point rollback.
     private final Deque<Branch> branches = new ArrayDeque<>();
@@ -130,7 +143,7 @@ final class CraftPlanner {
         int nextChoice;
         final int totalChoices;
         final int savedOperations;
-        final int savedRemaining;
+        final long savedRemaining;
         final List<ItemStack> savedStock;
         final List<Frame> savedStack;
         final List<Recipe<?>> savedRoutes;
@@ -140,7 +153,7 @@ final class CraftPlanner {
             boolean routeStage,
             int totalChoices,
             int savedOperations,
-            int savedRemaining,
+            long savedRemaining,
             List<ItemStack> savedStock,
             Deque<Frame> stack,
             List<Recipe<?>> savedRoutes,
@@ -163,7 +176,8 @@ final class CraftPlanner {
 
     CraftPlanner(ServerPlayer player, CraftNetwork.Request request) {
         this.request = request;
-        remaining = request.target();
+        // Single crafts never get far enough for the difference to matter.
+        remaining = request.target().longValueSaturated();
         menu = player.containerMenu;
         station = CraftStation.find(menu);
         initialStock = ServerInventory.snapshot(player);
@@ -177,6 +191,9 @@ final class CraftPlanner {
     }
 
     boolean ready() { return remaining <= 0; }
+
+    /** Stop work in the background. The planner is of no use afterwards. */
+    void cancel() { if (bulk != null) bulk.cancel(); }
 
     boolean inventoryUnchanged(ServerPlayer player) {
         var current = ServerInventory.snapshot(player);
@@ -199,7 +216,7 @@ final class CraftPlanner {
             if (advanceDeterministic(player, deadline)) {
                 return true;
             }
-            // Fall back cleanly to the general backtracking planner.
+            // Fall back cleanly to the whole-order and backtracking planners.
             deterministicActive = false;
             operations.clear();
             stack.clear();
@@ -209,7 +226,7 @@ final class CraftPlanner {
             pendingRoutes = null;
             pendingRouteNodes = null;
             targetCheckpoint = null;
-            remaining = request.target();
+            remaining = request.target().longValueSaturated();
             loadInitialStock();
             if (System.nanoTime() - deadline >= 0) return true;
         }
@@ -217,6 +234,23 @@ final class CraftPlanner {
         if (index == null) index = ServerRecipeIndex.get(player);
         if (index != ServerRecipeIndex.get(player)) return false;
         if (!index.ready(player)) return true;
+        if (bulkActive) {
+            if (bulk == null) bulk = BulkCraft.create(request, initialStock, index, player.serverLevel(), this::supported);
+            if (bulk != null) {
+                var status = bulk.advance(deadline);
+                if (status == BulkPlanner.Status.RUNNING) return true;
+                if (status == BulkPlanner.Status.SUCCESS && bulk.emit(operations,
+                    (recipe, inputs, target) -> assemble(player, recipe, inputs, target, false))) {
+                    remaining = 0;
+                    return true;
+                }
+                operations.clear();
+                if (status == BulkPlanner.Status.MISSING && bulk.conclusive()) return false;
+            }
+            bulkActive = false;
+            bulk = null;
+            if (System.nanoTime() - deadline >= 0) return true;
+        }
         do {
             if (++work > 100000 || operations.size() >= MAX_OPERATIONS || stock.size() > 128) return false;
             if (stack.isEmpty()) {
@@ -256,7 +290,7 @@ final class CraftPlanner {
             }
         }
         int root = hintRecipes.length - 1;
-        if (root < 0 || hintRecipes[root] == null) return false;
+        if (root < 0 || hintRecipes[root] == null || feedsItself(player, hintRecipes[root])) return false;
         Set<Recipe<?>> active = Collections.newSetFromMap(new IdentityHashMap<>(16));
         do {
             if (++work > 100000 || operations.size() >= MAX_OPERATIONS || stock.size() > 128) return false;
@@ -265,9 +299,23 @@ final class CraftPlanner {
             active.clear();
             ItemStack produced = craftNodeDeterministic(player, root, 0, active, true);
             if (produced == null) return false;
+            // An order which cannot fit is left to the whole-order planner right away.
+            long rounds = (remaining - 1) / produced.getCount() + 1;
+            int limit = operations.stream().allMatch(Operation::repeatable) ? MAX_SINGLE_CRAFTS : MAX_OPERATIONS;
+            if (rounds > 0 && beforeOps == 0 && rounds > limit / operations.size()) return false;
             repeatTarget(beforeStock, beforeOps, 0);
         } while (!ready() && System.nanoTime() - deadline < 0);
         return true;
+    }
+
+    // Copying recipes, such as those for smithing templates, are ordered by what they gain.
+    private static boolean feedsItself(ServerPlayer player, Recipe<?> recipe) {
+        ItemStack output = recipe.getResultItem(player.serverLevel().registryAccess());
+        for (Ingredient ingredient : recipe.getIngredients()) {
+            ItemStack[] items = ingredient.getItems();
+            if (items.length == 1 && items[0].is(output.getItem()) && ingredient.test(output)) return true;
+        }
+        return false;
     }
 
     private ItemStack craftNodeDeterministic(
@@ -599,11 +647,21 @@ final class CraftPlanner {
     }
 
     private ItemStack assembleFrame(ServerPlayer player, Frame frame, boolean isRoot) {
+        Operation operation = assemble(player, frame.recipe, frame.inputs, isRoot, true);
+        if (operation == null) return null;
+        operations.add(operation);
+        if (isRoot) remaining -= operation.output().getCount();
+        return operation.output();
+    }
+
+    // Check one craft against the real recipe.
+    private Operation assemble(ServerPlayer player, Recipe<?> planned, List<ItemStack> inputs,
+                               boolean isRoot, boolean creditRemainders) {
         var level = player.serverLevel();
         ItemStack output;
         boolean batchable = false;
         boolean repeatable = true;
-        if (frame.recipe instanceof CraftingRecipe recipe) {
+        if (planned instanceof CraftingRecipe recipe) {
             int width = station.grid().getWidth();
             int stride = recipe instanceof ShapedRecipe shaped ? shaped.getWidth() : width;
             var items = NonNullList.withSize(station.grid().getContainerSize(), ItemStack.EMPTY);
@@ -613,7 +671,7 @@ final class CraftPlanner {
                 if (recipe.getIngredients().get(i).isEmpty()) continue;
                 int dest = i / stride * width + i % stride;
                 if (dest >= items.size()) return null;
-                items.set(dest, frame.inputs.get(input++).copy());
+                items.set(dest, inputs.get(input++).copy());
             }
             var grid = new TransientCraftingContainer(menu, width, station.grid().getHeight(), items);
             if (!recipe.matches(grid, level)) return null;
@@ -623,7 +681,7 @@ final class CraftPlanner {
             batchable = recipe.getClass() == ShapedRecipe.class || recipe.getClass() == ShapelessRecipe.class;
             repeatable = batchable;
             if (batchable) {
-                for (ItemStack used : frame.inputs) {
+                for (ItemStack used : inputs) {
                     if (used.isDamageableItem()) {
                         batchable = false;
                         repeatable = false;
@@ -636,24 +694,19 @@ final class CraftPlanner {
                     batchable = false;
                     repeatable = false;
                 }
-                credit(remainder);
+                if (creditRemainders) credit(remainder);
             }
         } else {
-            var cooking = (AbstractCookingRecipe) frame.recipe;
-            var container = new SimpleContainer(frame.inputs.get(0).copy());
+            var cooking = (AbstractCookingRecipe) planned;
+            var container = new SimpleContainer(inputs.get(0).copy());
             if (!cooking.matches(container, level)) return null;
             output = cooking.assemble(container, level.registryAccess());
-            if (frame.inputs.get(0).isDamageableItem()) {
+            if (inputs.get(0).isDamageableItem()) {
                 repeatable = false;
             }
         }
         if (output.isEmpty() || output.getCount() > output.getMaxStackSize()) return null;
-        ItemStack actual = output.copy();
-        operations.add(new Operation(frame.recipe, List.copyOf(frame.inputs), actual, isRoot, batchable, repeatable));
-        if (isRoot) {
-            remaining -= actual.getCount();
-        }
-        return actual;
+        return new Operation(planned, List.copyOf(inputs), output.copy(), isRoot, batchable, repeatable, 1);
     }
 
     private boolean finish(ServerPlayer player, Frame frame) {

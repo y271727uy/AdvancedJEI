@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.supply;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.CostLedger;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.MutableCost;
@@ -31,7 +32,7 @@ public final class TreeInventory {
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             ItemStack stack = inventory.getItem(i);
             if (!stack.isEmpty()) {
-                CostLedger.addSupply(result, stack, stack.getCount());
+                CostLedger.addSupply(result, stack, PlannerAmount.of(stack.getCount()));
             }
         }
         // Items in the currently open container are also available to the
@@ -47,7 +48,7 @@ public final class TreeInventory {
                 }
                 ItemStack stack = slot.getItem();
                 if (!stack.isEmpty()) {
-                    CostLedger.addSupply(result, stack, stack.getCount());
+                    CostLedger.addSupply(result, stack, PlannerAmount.of(stack.getCount()));
                 }
             }
         }
@@ -89,7 +90,7 @@ public final class TreeInventory {
         cachedInventory = fresh;
         Map<String, Long> amounts = new LinkedHashMap<>(fresh.size() * 2);
         for (Map.Entry<String, MutableCost> entry : fresh.entrySet()) {
-            amounts.put(entry.getKey(), entry.getValue().amount);
+            amounts.put(entry.getKey(), entry.getValue().amount.longValueSaturated());
         }
         cachedInventoryAmounts = Map.copyOf(amounts);
     }
@@ -149,7 +150,7 @@ public final class TreeInventory {
         for (String key : keys) {
             MutableCost value = inventory.get(key);
             if (value != null) {
-                total = TreeMath.safeAdd(total, value.amount);
+                total = TreeMath.safeAdd(total, value.amount.longValueSaturated());
             }
         }
         return total;

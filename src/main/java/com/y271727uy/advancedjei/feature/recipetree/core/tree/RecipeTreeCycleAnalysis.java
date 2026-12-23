@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.tree;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.CycleMaterial;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.computatio.api.cycle.CycleLimits;
@@ -36,12 +37,12 @@ public final class RecipeTreeCycleAnalysis {
         }
     };
 
-    private record ReportCacheKey(int routeIndex, long goalAmount, boolean needsFirstTemplate, Map<String, Long> stock) {}
+    private record ReportCacheKey(int routeIndex, BigInteger goalAmount, boolean needsFirstTemplate, Map<String, Long> stock) {}
 
     public record Report(
         Set<String> members,
         String goalKey,
-        long goalAmount,
+        BigInteger goalAmount,
         CycleStatus status,
         Map<String, BigInteger> requiredSeed,
         Map<String, BigInteger> seedShortfall,
@@ -69,7 +70,7 @@ public final class RecipeTreeCycleAnalysis {
         int routeIndex,
         Set<String> members,
         String goalKey,
-        long goalAmount,
+        BigInteger goalAmount,
         Map<String, Long> componentStock,
         CycleProblem<String, String> problem,
         Map<String, String> recipeLabels,
@@ -103,7 +104,7 @@ public final class RecipeTreeCycleAnalysis {
                 );
                 FailureMemo.Request<Integer, String, Long> memoRequest = new FailureMemo.Request<>(
                     component.routeIndex(),
-                    Map.of(component.goalKey(), component.goalAmount()),
+                    Map.of(component.goalKey(), PlannerAmount.of(component.goalAmount()).longValueSaturated()),
                     component.componentStock(),
                     Map.of()
                 );
@@ -223,7 +224,7 @@ public final class RecipeTreeCycleAnalysis {
             if (problems.size() >= MAX_COMPONENTS) {
                 RecipeTreeNode entry = route.entry();
                 problems.add(new Component(routeIndex, route.members(), entry.ingredientKey(),
-                    TreeStacks.mapAmount(entry.stack(), entry.amount()), Map.of(), null, Map.of(), null, false));
+                    TreeStacks.mapAmount(entry.stack(), entry.amount()).toBigInteger(), Map.of(), null, Map.of(), null, false));
                 continue;
             }
             problems.add(buildComponent(routeIndex, route, stock));
@@ -277,7 +278,7 @@ public final class RecipeTreeCycleAnalysis {
     private static Component buildComponent(int routeIndex, Route route, Map<String, Long> stock) {
         RecipeTreeNode entry = route.entry();
         String goal = entry.ingredientKey();
-        long amount = TreeStacks.mapAmount(entry.stack(), entry.amount());
+        BigInteger amount = TreeStacks.mapAmount(entry.stack(), entry.amount()).toBigInteger();
         var builder = CycleProblem.<String, String>builder();
         route.members().forEach(builder::member);
         Map<String, String> labels = new LinkedHashMap<>();
@@ -339,7 +340,7 @@ public final class RecipeTreeCycleAnalysis {
             componentStock.put(key, available);
             builder.stock(key, available);
         }
-        boolean needsFirstTemplate = entry.duplicatesTemplate() && id == 1 && amount > 0
+        boolean needsFirstTemplate = entry.duplicatesTemplate() && id == 1 && amount.signum() > 0
             && stock.getOrDefault(goal, 0L) == 0L;
         if (needsFirstTemplate) {
             componentStock.put(goal, 1L);

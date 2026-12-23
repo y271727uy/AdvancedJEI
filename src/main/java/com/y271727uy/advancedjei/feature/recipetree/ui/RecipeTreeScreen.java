@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.ui;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.input.AdvancedKeys;
 import com.mojang.blaze3d.platform.InputConstants;
 
@@ -175,7 +177,7 @@ public final class RecipeTreeScreen extends Screen {
         int totalWidth = font.width(Component.translatable("advancedjei.recipe_tree.total_cost"));
         modeX = costCenterX + totalWidth / 2 + 6;
         modeY = costY - 22;
-        String batches = "x" + tree.batches();
+        String batches = "x" + TreeAmounts.label(tree.batches());
         batchX = tree.root().x() + nodeWidth(tree.root()) / 2 + 6;
         batchY = tree.root().y() - 11;
         batchWidth = font.width(batches) + 12;
@@ -186,7 +188,7 @@ public final class RecipeTreeScreen extends Screen {
     }
 
     private static boolean hasVisibleInputs(RecipeTreeNode node) {
-        return node.duplicatesTemplate() ? node.children().stream().anyMatch(child -> child.amount() > 0)
+        return node.duplicatesTemplate() ? node.children().stream().anyMatch(child -> child.amount().signum() > 0)
             : !node.children().isEmpty();
     }
 
@@ -202,7 +204,7 @@ public final class RecipeTreeScreen extends Screen {
         int first = Integer.MAX_VALUE;
         int last = Integer.MIN_VALUE;
         for (RecipeTreeNode child : node.children()) {
-            if (node.duplicatesTemplate() && child.amount() == 0) continue;
+            if (node.duplicatesTemplate() && child.amount().isZero()) continue;
             int x = layoutNode(child, depth + 1, nextLeaf);
             first = Math.min(first, x);
             last = Math.max(last, x);
@@ -325,7 +327,7 @@ public final class RecipeTreeScreen extends Screen {
             for (RecipeTreeNode node : visibleNodes) {
                 if (node.expanded()) {
                     for (RecipeTreeNode child : node.children()) {
-                        if (node.duplicatesTemplate() && child.amount() == 0) continue;
+                        if (node.duplicatesTemplate() && child.amount().isZero()) continue;
                         drawConnection(graphics, node, child);
                     }
                 }
@@ -486,7 +488,7 @@ public final class RecipeTreeScreen extends Screen {
         int color = containsTreeArea(treeMouseX, treeMouseY, batchX, batchY, batchWidth, 22)
             ? 0xFF8099FF
             : 0xFFFFFFFF;
-        graphics.drawString(font, "x" + tree.batches(), batchX + 6, batchY + 7, color, true);
+        graphics.drawString(font, "x" + TreeAmounts.label(tree.batches()), batchX + 6, batchY + 7, color, true);
     }
 
     private void drawCost(GuiGraphics graphics, RenderCost renderCost) {
@@ -598,7 +600,7 @@ public final class RecipeTreeScreen extends Screen {
         }
         RecipeTree tree = RecipeTreeSession.tree();
         if (tree != null && containsTreeArea(treeMouseX, treeMouseY, batchX, batchY, batchWidth, 22)) {
-            graphics.renderTooltip(font, Component.translatable("advancedjei.recipe_tree.batch", tree.batches()), mouseX, mouseY);
+            graphics.renderTooltip(font, Component.translatable("advancedjei.recipe_tree.batch", TreeAmounts.full(tree.batches())), mouseX, mouseY);
         } else if (tree != null && containsTreeArea(treeMouseX, treeMouseY, modeX, modeY, 16, 16)) {
             String key = tree.craftingMode()
                 ? "advancedjei.recipe_tree.mode.craft"
@@ -900,16 +902,15 @@ public final class RecipeTreeScreen extends Screen {
         RecipeTree tree = RecipeTreeSession.tree();
         int[] point = treeMouse(mouseX, mouseY);
         if (tree != null && containsTreeArea(point[0], point[1], batchX, batchY, batchWidth, 22) && scrollY != 0) {
-            long adjustment;
+            PlannerAmount batches = tree.batches();
             if (hasControlDown()) {
-                adjustment = scrollY > 0 ? tree.batches() : -Math.max(1, tree.batches() / 2);
+                // Halving rounds up.
+                batches = scrollY > 0 ? batches.multiply(2) : batches.ceilDiv(PlannerAmount.of(2));
             } else {
-                adjustment = scrollY > 0 ? 1 : -1;
-                if (hasShiftDown()) {
-                    adjustment *= 16;
-                }
+                int step = hasShiftDown() ? 16 : 1;
+                batches = batches.add(scrollY > 0 ? step : -step);
             }
-            tree.setBatches(tree.batches() + adjustment);
+            tree.setBatches(batches);
             RecipeTreeSession.savePersistentState();
             rebuildLayout(false);
             RecipeTreeFavorites.refreshNow();

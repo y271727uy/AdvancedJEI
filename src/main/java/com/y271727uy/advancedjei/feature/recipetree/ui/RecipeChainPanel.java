@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.ui;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.input.AdvancedKeys;
 
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Analysis;
@@ -153,7 +155,7 @@ public final class RecipeChainPanel {
         int direction = delta > 0 ? 1 : -1;
         if (Screen.hasControlDown() && group.linked) {
             var tree = group.tree;
-            tree.setBatches(tree.batches() + direction * (Screen.hasAltDown() ? 10 : 1));
+            tree.setBatches(tree.batches().add(direction * (Screen.hasAltDown() ? 10 : 1)));
             RecipeTreeSession.groupChanged(group);
         } else if (Screen.hasAltDown() && !Screen.hasControlDown()) {
             RecipeTreeSession.moveGroup(group, -direction);
@@ -163,10 +165,10 @@ public final class RecipeChainPanel {
         return true;
     }
 
-    private record Entry(ItemStack stack, long count, IDrawable badge, String amountText) {}
+    private record Entry(ItemStack stack, PlannerAmount count, IDrawable badge, String amountText) {}
     private record Section(String key, int color, List<Entry> items, boolean names) {}
 
-    private static Entry entry(ItemStack stack, long count, IDrawable badge, boolean rawFluidMillibuckets) {
+    private static Entry entry(ItemStack stack, PlannerAmount count, IDrawable badge, boolean rawFluidMillibuckets) {
         String amountText = FluidRecipeIntegration.fluidKey(stack).isPresent()
             ? FluidRecipeIntegration.formatAmount(rawFluidMillibuckets
                 ? count : FluidRecipeIntegration.amountForUnits(stack, count))
@@ -189,22 +191,22 @@ public final class RecipeChainPanel {
         if (shift) {
             for (var cost : analysis.leftovers()) outputs.add(entry(cost.stack(), cost.required(), null, false));
             for (var step : steps) {
-                if (step.remaining() > 0) needed.add(entry(step.stack(), step.remaining(),
+                if (step.remaining().signum() > 0) needed.add(entry(step.stack(), step.remaining(),
                     RecipeTreeFavorites.categoryIcon(step.recipe().category()), false));
             }
         }
         for (var cost : analysis.costs()) {
             if (!shift) materials.add(entry(cost.stack(), cost.required(), null, false));
             else {
-                if (cost.missing() > 0) missing.add(entry(cost.stack(), cost.missing(), null, false));
-                long required = cost.required();
+                if (cost.missing().signum() > 0) missing.add(entry(cost.stack(), cost.missing(), null, false));
+                PlannerAmount required = cost.required();
                 boolean fluid = FluidRecipeIntegration.fluidKey(cost.stack()).isPresent();
                 if (fluid) required = FluidRecipeIntegration.amountForUnits(cost.stack(), required);
-                long available = Math.min(cost.supplied(), required);
-                if (available > 0) materials.add(entry(cost.stack(), available, null, true));
+                PlannerAmount available = required.min(PlannerAmount.of(cost.supplied()));
+                if (available.signum() > 0) materials.add(entry(cost.stack(), available, null, true));
             }
         }
-        var descending = Comparator.comparingLong(Entry::count).reversed();
+        var descending = Comparator.comparing(Entry::count).reversed();
         missing.sort(descending);
         materials.sort(descending);
         List<Section> built = List.of(
@@ -261,7 +263,7 @@ public final class RecipeChainPanel {
         g.enableScissor(x - 1, top, x + width + 2, top + visible);
         int y = top - scroll;
         var header = Component.translatable(tree.manual() ? "advancedjei.chain.manual_header" : "advancedjei.chain.auto_header",
-            RecipeTreeSession.groups().indexOf(group) + 1, tree.root().stack().getHoverName(), tree.batches());
+            RecipeTreeSession.groups().indexOf(group) + 1, tree.root().stack().getHoverName(), TreeAmounts.full(tree.batches()));
         g.drawString(font, font.plainSubstrByWidth(header.getString(), width), x, y,
             group == RecipeTreeSession.selectedGroup() ? 0xFFEEEEEE : 0xFFCCCCCC);
         y += 13;

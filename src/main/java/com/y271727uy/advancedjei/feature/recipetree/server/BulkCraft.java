@@ -1,0 +1,558 @@
+package com.y271727uy.advancedjei.feature.recipetree.server;
+
+import com.y271727uy.advancedjei.feature.recipetree.core.plan.BulkPlanner;
+import com.y271727uy.advancedjei.feature.recipetree.core.plan.GrowthLoops;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Predicate;
+
+// Translates recipes, tags and tree hints for BulkPlanner, then unrolls its answer into single crafts.
+// Recipes with remainders, tools or custom logic are left to the backtracking planner.
+final class BulkCraft {
+    interface Assembler {
+        CraftPlanner.Operation assemble(Recipe<?> recipe, List<ItemStack> inputs, boolean target);
+    }
+
+    private static final int MAX_OPERATIONS = 32768;
+    // One slot of the player's inventory stays free.
+    private static final int MAX_SLOTS = 35;
+    private static final int MAX_STEPS = 2048;
+    // Equal crafts are merged, so a short list of steps alone does not bound the work.
+    private static final int MAX_PORTIONS = 32768;
+    private static final CraftNetwork.Hint AUTO = new CraftNetwork.Hint(-1, -1, false);
+
+    // One distinct item and tag. Compared by identity.
+    private static final class Kind {
+        final ItemStack stack;
+        final List<Batch> makers = new ArrayList<>();
+        // Loops which need some of it in stock until they are done.
+        final List<Batch> loops = new ArrayList<>();
+        long held;
+        // While planning the order of crafts: includes what is set aside but not used yet.
+        long present;
+
+        Kind(ItemStack stack) { this.stack = stack.copyWithCount(1); }
+    }
+
+    private record Route(Recipe<?> recipe, int node) {}
+    private record Group(List<Kind> options, CraftNetwork.Hint hint, List<Route> routes) {}
+    // slots[i] is the input group used by the recipe's i-th non-empty ingredient.
+    private record Source(Recipe<?> recipe, int[] slots) {}
+
+    // The same craft several times in a row.
+    private static final class Run {
+        final CraftPlanner.Operation craft;
+        final Map<Kind, Integer> inputs = new LinkedHashMap<>();
+        final PlannerAmount times;
+        PlannerAmount left;
+
+        Run(CraftPlanner.Operation craft, Kind[] inputs, PlannerAmount times) {
+            this.craft = craft;
+            this.times = times;
+            for (Kind kind : inputs) this.inputs.merge(kind, 1, Integer::sum);
+        }
+    }
+
+    private static final class Batch {
+        final List<Run> crafts = new ArrayList<>();
+        final Kind output;
+        final int yield;
+        final PlannerAmount times;
+        // Only for loops: one batch per recipe.
+        final GrowthLoops.Lap<Kind> lap;
+        final List<Batch> parts = new ArrayList<>();
+        int current;
+        PlannerAmount left;
+        boolean active;
+
+        Batch(BulkPlanner.Step<Kind> step, GrowthLoops.Lap<Kind> lap) {
+            output = step.recipe().output();
+            yield = step.recipe().yield();
+            times = step.times();
+            this.lap = lap;
+        }
+
+        void reset() {
+            left = times;
+            current = 0;
+            active = false;
+            for (Run run : crafts) run.left = run.times;
+            parts.forEach(Batch::reset);
+        }
+    }
+
+    private final CraftNetwork.Request request;
+    private final ServerRecipeIndex index;
+    private final ServerLevel level;
+    private final Predicate<Recipe<?>> supported;
+    // Tree nodes whose branch holds a choice locked by the player. The others only say which recipe is preferred,
+    // so equal recipes can share one node.
+    private final BitSet locked = new BitSet();
+    private final Set<net.minecraft.resources.ResourceLocation> preferred = new HashSet<>();
+    private final Map<Item, List<Kind>> kinds = new IdentityHashMap<>();
+    private final List<Kind> stocked = new ArrayList<>();
+    private final Map<Object, Optional<BulkPlanner.Recipe<Kind>>> recipes = new HashMap<>();
+    private BulkPlanner<Kind> planner;
+    private BulkPlanner.Recipe<Kind> root;
+    // The ordered recipe as a loop if it needs its own output. The order then counts what is gained.
+    private GrowthLoops.Lap<Kind> rootLap;
+    private Map<Kind, Long> amounts;
+    private final Map<BulkPlanner.Recipe<Kind>, GrowthLoops.Lap<Kind>> laps = new IdentityHashMap<>();
+
+    // Difficult orders finish here, so they neither wait for the next tick nor slow it down. Recipes and
+    // ingredients may run code of other mods and are therefore only touched on the server thread.
+    private static final ThreadPoolExecutor WORKERS = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), task -> {
+            var thread = new Thread(task, "AdvancedJEI crafting planner");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        });
+    static { WORKERS.allowCoreThreadTimeOut(true); }
+
+    private static final long WORKER_SLICE_NANOS = 5_000_000L;
+    // Orders this small are checked for loops right away.
+    private static final int MAX_QUICK_LOOKUPS = 256;
+    private GrowthLoops<Kind> loops;
+    private Future<BulkPlanner.Status> pending;
+    private volatile boolean cancelled;
+    // Whether something was left out that the backtracking planner could still use.
+    private boolean omitted;
+
+    private BulkCraft(CraftNetwork.Request request, ServerRecipeIndex index, ServerLevel level,
+                      Predicate<Recipe<?>> supported) {
+        this.request = request;
+        this.index = index;
+        this.level = level;
+        this.supported = supported;
+        for (int i = 0; i < request.nodes().size(); i++) {
+            var node = request.nodes().get(i);
+            preferred.add(node.recipe());
+            for (var hint : node.inputs()) {
+                if (hint.fixed() || hint.item() >= 0 || hint.producer() >= 0 && hint.producer() < i && locked.get(hint.producer())) locked.set(i);
+            }
+        }
+    }
+
+    static BulkCraft create(CraftNetwork.Request request, List<ItemStack> stock, ServerRecipeIndex index,
+                            ServerLevel level, Predicate<Recipe<?>> supported) {
+        var craft = new BulkCraft(request, index, level, supported);
+        for (ItemStack item : stock) {
+            Kind kind = craft.kind(item);
+            if (kind.held == 0) craft.stocked.add(kind);
+            kind.held += item.getCount();
+        }
+        craft.stocked.sort(Comparator.comparing(kind -> kind.stack.hasTag()));
+        int node = request.nodes().size() - 1;
+        var recipe = level.getRecipeManager().byKey(request.nodes().get(node).recipe()).orElse(null);
+        var root = craft.recipe(new Route(recipe, craft.locked.get(node) ? node : -1));
+        if (root == null) return null;
+        var amounts = new LinkedHashMap<Kind, Long>();
+        for (Kind kind : craft.stocked) amounts.put(kind, (long) kind.held);
+        craft.root = root;
+        craft.amounts = amounts;
+        craft.rootLap = GrowthLoops.self(root, amounts);
+        if (craft.rootLap != null) craft.laps.put(craft.rootLap.recipe(), craft.rootLap);
+        craft.planner = craft.planner(craft::producing);
+        return craft;
+    }
+
+    private BulkPlanner<Kind> planner(BulkPlanner.Book<Kind> book) {
+        var target = rootLap == null ? root : rootLap.recipe();
+        return new BulkPlanner<>(book, amounts, target, request.target().ceilDiv(PlannerAmount.of(target.yield())));
+    }
+
+    /** Easy orders are answered at once. The others move to a worker when the time is up. */
+    BulkPlanner.Status advance(long deadline) {
+        if (pending == null) {
+            if (!planner.prepare(deadline)) return BulkPlanner.Status.RUNNING;
+            if (planner.status() == BulkPlanner.Status.SUCCESS) return BulkPlanner.Status.SUCCESS;
+            if (planner.status() != BulkPlanner.Status.RUNNING && planner.known().size() <= MAX_QUICK_LOOKUPS) {
+                if (!findLoops()) return planner.status();
+            }
+            pending = WORKERS.submit(this::finish);
+            return BulkPlanner.Status.RUNNING;
+        }
+        if (!pending.isDone()) return BulkPlanner.Status.RUNNING;
+        try {
+            return pending.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return BulkPlanner.Status.RUNNING;
+        } catch (ExecutionException error) {
+            throw new IllegalStateException("Crafting planner failed", error.getCause());
+        }
+    }
+
+    private BulkPlanner.Status finish() throws InterruptedException {
+        var status = search();
+        if (cancelled || status == BulkPlanner.Status.SUCCESS) return status;
+        // Loops can be costly to solve, so only if nothing else works.
+        if (loops == null && !findLoops()) return status;
+        if (!loops.find(() -> { if (cancelled) throw new InterruptedException("Crafting was cancelled"); })) return status;
+        laps.putAll(loops.laps());
+        if (rootLap == null) rootLap = loops.rootLap();
+        planner = planner(loops::producing);
+        // No other planner knows loops, so the first answer still holds if this one fails.
+        return search() == BulkPlanner.Status.SUCCESS ? BulkPlanner.Status.SUCCESS : status;
+    }
+
+    private boolean findLoops() {
+        var known = new IdentityHashMap<>(planner.known());
+        if (rootLap != null) {
+            int[] outside = rootLap.parts().get(0).outside();
+            for (int i = 0; i < outside.length; i++) if (outside[i] >= 0) {
+                known.put(root.inputs().get(i), known.getOrDefault(rootLap.recipe().inputs().get(outside[i]), List.of()));
+            }
+        }
+        loops = new GrowthLoops<>(known, root, amounts);
+        return loops.possible();
+    }
+
+    private BulkPlanner.Status search() {
+        var status = planner.status();
+        while (status == BulkPlanner.Status.RUNNING && !cancelled) {
+            status = planner.advance(System.nanoTime() + WORKER_SLICE_NANOS);
+        }
+        return status;
+    }
+
+    /** After MISSING: true if no other planner can find a way either. */
+    boolean conclusive() { return !omitted; }
+
+    void cancel() {
+        cancelled = true;
+        if (pending instanceof Runnable task) WORKERS.remove(task);
+    }
+
+    private Kind kind(ItemStack stack) {
+        var known = kinds.computeIfAbsent(stack.getItem(), key -> new ArrayList<>(1));
+        for (Kind kind : known) if (ItemStack.isSameItemSameTags(kind.stack, stack)) return kind;
+        Kind kind = new Kind(stack);
+        known.add(kind);
+        return kind;
+    }
+
+    private List<BulkPlanner.Recipe<Kind>> producing(BulkPlanner.Input<Kind> input) {
+        var result = new ArrayList<BulkPlanner.Recipe<Kind>>();
+        for (Route route : ((Group) input.context()).routes()) {
+            var recipe = recipe(route);
+            if (recipe != null) result.add(recipe);
+        }
+        return result;
+    }
+
+    private BulkPlanner.Recipe<Kind> recipe(Route route) {
+        Object key = route.node() >= 0 ? (Object) route.node() : route.recipe();
+        var known = recipes.get(key);
+        if (known == null) {
+            recipes.put(key, known = Optional.ofNullable(build(route)));
+            if (known.isEmpty()) omitted = true;
+        }
+        return known.orElse(null);
+    }
+
+    private BulkPlanner.Recipe<Kind> build(Route route) {
+        Recipe<?> recipe = route.recipe();
+        if (!plain(recipe)) return null;
+        ItemStack output = recipe.getResultItem(level.registryAccess());
+        if (output.isEmpty() || output.getCount() > output.getMaxStackSize()) return null;
+        var ingredients = recipe.getIngredients().stream().filter(each -> !each.isEmpty()).toList();
+        var hints = route.node() < 0 ? Collections.nCopies(ingredients.size(), AUTO)
+            : request.nodes().get(route.node()).inputs();
+        if (ingredients.isEmpty() || hints.size() != ingredients.size()) return null;
+
+        var groups = new LinkedHashMap<Group, Integer>();
+        int[] slots = new int[ingredients.size()];
+        int[] amounts = new int[slots.length];
+        for (int i = 0; i < slots.length; i++) {
+            Group group = group(ingredients.get(i), hints.get(i), route.node());
+            Integer slot = groups.putIfAbsent(group, groups.size());
+            slots[i] = slot == null ? groups.size() - 1 : slot;
+            amounts[slots[i]]++;
+        }
+        var inputs = new ArrayList<BulkPlanner.Input<Kind>>();
+        for (Group group : groups.keySet()) {
+            inputs.add(new BulkPlanner.Input<>(group.options(), amounts[inputs.size()], group));
+        }
+        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), kind(output), output.getCount(), List.copyOf(inputs));
+        sources.put(result, new Source(recipe, slots));
+        return result;
+    }
+
+    private final Map<BulkPlanner.Recipe<Kind>, Source> sources = new IdentityHashMap<>();
+
+    private boolean plain(Recipe<?> recipe) {
+        return supported.test(recipe) && !recipe.isSpecial() && (recipe.getClass() == ShapedRecipe.class
+            || recipe.getClass() == ShapelessRecipe.class || recipe instanceof AbstractCookingRecipe);
+    }
+
+    private static boolean consumed(ItemStack stack) {
+        return !stack.isDamageableItem() && !stack.hasCraftingRemainingItem();
+    }
+
+    private Group group(Ingredient ingredient, CraftNetwork.Hint hint, int node) {
+        var options = new LinkedHashSet<Kind>();
+        for (Kind kind : stocked) {
+            if (accepts(ingredient, hint, kind.stack)) options.add(kind);
+            else if (!consumed(kind.stack) && ingredient.test(kind.stack)) omitted = true;
+        }
+        var routes = new LinkedHashMap<Recipe<?>, Route>();
+        if (hint.producer() >= 0 && hint.producer() < node) {
+            level.getRecipeManager().byKey(request.nodes().get(hint.producer()).recipe())
+                .ifPresent(recipe -> offer(new Route(recipe, locked.get(hint.producer()) ? hint.producer() : -1),
+                    ingredient, hint, options, routes));
+        }
+        if (!hint.fixed()) {
+            int scanned = 0;
+            outer: for (ItemStack candidate : ingredient.getItems()) {
+                if (hint.item() >= 0 && hint.item() != Item.getId(candidate.getItem())) continue;
+                for (Recipe<?> recipe : index.producing(candidate.getItem())) {
+                    if (++scanned > 256 || routes.size() >= 64) break outer;
+                    offer(new Route(recipe, -1), ingredient, hint, options, routes);
+                }
+            }
+        }
+        var ordered = new ArrayList<>(routes.values());
+        ordered.sort(Comparator.comparing(route -> route.node() < 0 && !preferred.contains(route.recipe().getId())));
+        return new Group(List.copyOf(options), hint, ordered);
+    }
+
+    private void offer(Route route, Ingredient ingredient, CraftNetwork.Hint hint, Set<Kind> options,
+                       Map<Recipe<?>, Route> routes) {
+        if (routes.containsKey(route.recipe()) || !supported.test(route.recipe())) return;
+        ItemStack output = route.recipe().getResultItem(level.registryAccess());
+        if (output.isEmpty() || !plain(route.recipe()) || !accepts(ingredient, hint, output)) {
+            // Unusual recipes may well produce something suitable once they are really assembled.
+            omitted |= output.isEmpty() || !plain(route.recipe()) || !consumed(output);
+            return;
+        }
+        options.add(kind(output));
+        routes.put(route.recipe(), route);
+    }
+
+    private static boolean accepts(Ingredient ingredient, CraftNetwork.Hint hint, ItemStack stack) {
+        return consumed(stack) && (hint.item() < 0 || hint.item() == Item.getId(stack.getItem())) && ingredient.test(stack);
+    }
+
+    private Deque<CraftPlanner.Operation> output;
+    private CraftPlanner.Operation last;
+    private long slots;
+    private long peak;
+
+    // False when a recipe does not behave as planned or the order is too long. The output may then be partial.
+    boolean emit(Deque<CraftPlanner.Operation> output, Assembler assembler) {
+        if (planner.steps().size() > MAX_STEPS) return false;
+        var held = new IdentityHashMap<Kind, Long>();
+        for (var known : kinds.values()) for (Kind kind : known) held.put(kind, kind.held);
+        var batches = unroll(assembler);
+        if (batches == null) return false;
+        for (Batch batch : batches) {
+            batch.output.makers.add(batch);
+            if (batch.lap != null) batch.lap.seed().keySet().forEach(kind -> kind.loops.add(batch));
+        }
+        // Make intermediates only when the next targets need them. The more targets at a time the faster, as long
+        // as everything fits into the inventory.
+        Batch root = batches.get(batches.size() - 1);
+        Deque<CraftPlanner.Operation> best = null;
+        long least = Long.MAX_VALUE;
+        for (long size = root.times.longValueSaturated(); ; size = (size - 1) / 4 + 1) {
+            boolean pulled = pullAll(batches, held, List.of(root), size);
+            if (pulled && peak < least) {
+                least = peak;
+                best = this.output;
+            }
+            if (least <= MAX_SLOTS || size == 1 || this.output.size() > MAX_OPERATIONS || portions(root, size) > MAX_PORTIONS) break;
+        }
+        if (best == null) {
+            // Rare: the shortcut borrowed something a later step relied on. Completion order works unless a loop
+            // finds its seed used up.
+            if (!pullAll(batches, held, batches, Long.MAX_VALUE)) return false;
+            best = this.output;
+        }
+        output.addAll(best);
+        return true;
+    }
+
+    // Totals are exact, but what is held at any one time has to fit into a long. False asks for smaller portions.
+    private boolean pullAll(List<Batch> batches, Map<Kind, Long> held, List<Batch> wanted, long size) {
+        for (Batch batch : wanted) if (portions(batch, size) > MAX_PORTIONS) return false;
+        restart(batches, held);
+        try {
+            for (Batch batch : wanted) while (batch.left.signum() > 0) {
+                if (!pull(batch, Math.min(size, batch.left.longValueSaturated()))) return false;
+            }
+            return true;
+        } catch (ArithmeticException tooMuch) {
+            return false;
+        }
+    }
+
+    private static long portions(Batch batch, long size) {
+        return batch.times.ceilDiv(PlannerAmount.of(size)).longValueSaturated();
+    }
+
+    private void restart(List<Batch> batches, Map<Kind, Long> held) {
+        output = new ArrayDeque<>();
+        last = null;
+        slots = 0;
+        held.forEach((kind, count) -> {
+            kind.held = count;
+            kind.present = 0;
+            store(kind, count);
+        });
+        peak = 0;
+        batches.forEach(Batch::reset);
+    }
+
+    private void store(Kind kind, long amount) {
+        int size = kind.stack.getMaxStackSize();
+        long after = Math.addExact(kind.present, amount);
+        slots += TreeMath.ceilDiv(after, size) - TreeMath.ceilDiv(kind.present, size);
+        kind.present = after;
+        peak = Math.max(peak, slots);
+    }
+
+    private List<Batch> unroll(Assembler assembler) {
+        var batches = new ArrayList<Batch>();
+        for (var step : planner.steps()) {
+            boolean target = batches.size() == planner.steps().size() - 1;
+            var lap = laps.get(step.recipe());
+            Batch batch;
+            if (lap == null) batch = unroll(step, target, assembler);
+            else {
+                batch = new Batch(step, lap);
+                for (var part : lap.parts()) {
+                    var times = step.times().multiply(part.times());
+                    var supplies = new ArrayList<Map<Kind, PlannerAmount>>();
+                    for (int i = 0; i < part.outside().length; i++) {
+                        Kind inside = part.inside().get(i);
+                        supplies.add(inside == null ? step.supplies().get(part.outside()[i])
+                            : Map.of(inside, times.multiply(part.recipe().inputs().get(i).amount())));
+                    }
+                    Batch each = unroll(new BulkPlanner.Step<>(part.recipe(), times, supplies),
+                        target && part.recipe().output() == batch.output, assembler);
+                    if (each == null) return null;
+                    batch.parts.add(each);
+                }
+            }
+            if (batch == null) return null;
+            batches.add(batch);
+        }
+        return batches;
+    }
+
+    private Batch unroll(BulkPlanner.Step<Kind> step, boolean target, Assembler assembler) {
+        Source source = sources.get(step.recipe());
+        var batch = new Batch(step, null);
+        var supplies = new ArrayList<Deque<Map.Entry<Kind, PlannerAmount>>>();
+        for (var supply : step.supplies()) {
+            var queue = new ArrayDeque<Map.Entry<Kind, PlannerAmount>>();
+            supply.forEach((kind, amount) -> queue.add(new AbstractMap.SimpleEntry<>(kind, amount)));
+            supplies.add(queue);
+        }
+        int[] perCraft = new int[supplies.size()];
+        for (int slot : source.slots()) perCraft[slot]++;
+        var known = new HashMap<List<Kind>, CraftPlanner.Operation>();
+        for (var left = step.times(); left.signum() > 0; ) {
+            // As long as no material runs out, every craft uses the same inputs.
+            var same = left;
+            for (int i = 0; i < perCraft.length; i++) {
+                var supply = supplies.get(i).peek();
+                if (supply == null) return null;
+                same = same.min(supply.getValue().divide(PlannerAmount.of(perCraft[i])));
+            }
+            var count = same.max(PlannerAmount.ONE);
+            var used = new Kind[source.slots().length];
+            for (int i = 0; i < used.length; i++) {
+                var queue = supplies.get(source.slots()[i]);
+                var supply = queue.peek();
+                if (supply == null) return null;
+                used[i] = supply.getKey();
+                supply.setValue(supply.getValue().subtract(count));
+                if (supply.getValue().isZero()) queue.remove();
+            }
+            var craft = known.get(Arrays.asList(used));
+            if (craft == null) {
+                var inputs = new ArrayList<ItemStack>(used.length);
+                for (Kind kind : used) inputs.add(kind.stack.copy());
+                craft = assembler.assemble(source.recipe(), inputs, target);
+                if (craft == null || !craft.repeatable() || craft.output().getCount() != step.recipe().yield()
+                    || !ItemStack.isSameItemSameTags(craft.output(), batch.output.stack)) return null;
+                known.put(Arrays.asList(used), craft);
+            }
+            batch.crafts.add(new Run(craft, used, count));
+            left = left.subtract(count);
+        }
+        return batch;
+    }
+
+    // Some crafts, or laps of a loop.
+    private boolean pull(Batch batch, long times) {
+        if (batch.left.compareTo(PlannerAmount.of(times)) < 0 || output.size() > MAX_OPERATIONS) return false;
+        batch.active = true;
+        batch.left = batch.left.subtract(times);
+        while (times > 0) {
+            long count = times;
+            if (batch.lap != null) {
+                // Every lap returns more than it took, so the next ones can be larger.
+                for (var seed : batch.lap.seed().entrySet()) count = Math.min(count, seed.getKey().held / seed.getValue());
+                if (count == 0) return false;
+                for (var run : batch.lap.runs()) if (!pull(batch.parts.get(run.part()), Math.multiplyExact(count, run.count()))) return false;
+            } else {
+                Run run = batch.crafts.get(batch.current);
+                count = Math.min(count, run.left.longValueSaturated());
+                run.left = run.left.subtract(count);
+                long crafts = count;
+                if (run.left.isZero()) batch.current++;
+                for (var input : run.inputs.entrySet()) if (!take(input.getKey(), Math.multiplyExact(count, input.getValue()))) return false;
+                run.inputs.forEach((kind, amount) -> store(kind, -amount * crafts));
+                long made = Math.multiplyExact(count, batch.yield);
+                batch.output.held = Math.addExact(batch.output.held, made);
+                store(batch.output, made);
+                // Copies can only be used once they are made.
+                boolean merge = last == run.craft && !run.inputs.containsKey(batch.output)
+                    && output.getLast().times() <= Long.MAX_VALUE - count;
+                long before = merge ? output.removeLast().times() : 0;
+                output.add(run.craft.times(before + count));
+                last = run.craft;
+            }
+            times -= count;
+        }
+        batch.active = false;
+        return true;
+    }
+
+    private boolean take(Kind kind, long amount) {
+        while (true) {
+            Batch maker = null;
+            long missing = amount - kind.held;
+            // Loops go first while their seed is still there.
+            for (Batch loop : kind.loops) {
+                long seed = loop.lap.seed().get(kind);
+                if (loop.active || loop.left.isZero() || kind.held - amount >= seed) continue;
+                maker = loop;
+                missing = amount + seed - kind.held;
+            }
+            if (maker == null && missing <= 0) break;
+            if (maker == null) for (Batch each : kind.makers) {
+                if (!each.active && each.left.signum() > 0) {
+                    maker = each;
+                    break;
+                }
+            }
+            if (maker == null) return false;
+            long left = maker.left.longValueSaturated();
+            long needed = maker.output == kind ? (missing - 1) / maker.yield + 1 : left;
+            if (!pull(maker, Math.min(needed, left))) return false;
+        }
+        kind.held -= amount;
+        return true;
+    }
+}

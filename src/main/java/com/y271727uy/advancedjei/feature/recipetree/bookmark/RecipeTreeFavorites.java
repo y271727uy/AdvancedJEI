@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.bookmark;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.input.AdvancedKeys;
 
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Cost;
@@ -67,7 +69,7 @@ public final class RecipeTreeFavorites {
     private static final long REFRESH_INTERVAL_NANOS = 200_000_000L;
     private static BookmarkList bookmarkList;
     private static List<IElement<?>> elements = List.of();
-    private record GroupLayout(BookmarkGroup group, RecipeTreeNode root, long batches,
+    private record GroupLayout(BookmarkGroup group, RecipeTreeNode root, PlannerAmount batches,
                                boolean rows, boolean collapsed, boolean linked, Set<String> collapsedRecipes) {
         GroupLayout(BookmarkGroup group) {
             this(group, group.tree.root(), group.tree.batches(), group.rows, group.collapsed,
@@ -352,7 +354,7 @@ public final class RecipeTreeFavorites {
             BookmarkGroup group = groups.get(i);
             if (prev.group != group
                 || prev.root != group.tree.root()
-                || prev.batches != group.tree.batches()
+                || !prev.batches.equals(group.tree.batches())
                 || prev.rows != group.rows
                 || prev.collapsed != group.collapsed
                 || prev.linked != group.linked
@@ -493,6 +495,10 @@ public final class RecipeTreeFavorites {
         return FluidRecipeIntegration.toTyped(runtime.getIngredientManager(), stack);
     }
 
+    public static String amount(PlannerAmount value) {
+        return value.fitsLong() ? amount(value.longValue()) : TreeAmounts.compact(value);
+    }
+
     public static String amount(long value) {
         if (value >= 1_000_000_000L) return String.format(java.util.Locale.ROOT, "%.1fB", value / 1_000_000_000.0).replace(".0", "");
         if (value >= 1_000_000L) return String.format(java.util.Locale.ROOT, "%.1fM", value / 1_000_000.0).replace(".0", "");
@@ -619,11 +625,11 @@ public final class RecipeTreeFavorites {
             ));
             JeiTooltipIntegration.addAlternatives(tooltip, DirectoryRecipePlugin.getJeiRuntime(), tooltipAlternatives());
             long owned = owned();
-            long total = total();
+            PlannerAmount total = total();
             ItemStack source = sourceStack();
             if (!source.isEmpty() && FluidRecipeIntegration.fluidKey(source).isPresent()) {
-                long requiredAmount = FluidRecipeIntegration.amountForUnits(source, total);
-                long remainingAmount = Math.max(0L, requiredAmount - owned);
+                PlannerAmount requiredAmount = FluidRecipeIntegration.amountForUnits(source, total);
+                PlannerAmount remainingAmount = requiredAmount.subtract(owned).max(PlannerAmount.ZERO);
                 tooltip.add(Component.translatable(
                     "advancedjei.recipe_tree.favorite.remaining",
                     FluidRecipeIntegration.formatAmount(remainingAmount)
@@ -634,9 +640,9 @@ public final class RecipeTreeFavorites {
                     FluidRecipeIntegration.formatAmount(requiredAmount)
                 ).withStyle(ChatFormatting.GRAY));
             } else {
-                long remaining = Math.max(0, total - owned);
+                PlannerAmount remaining = total.subtract(owned).max(PlannerAmount.ZERO);
                 tooltip.add(Component.translatable("advancedjei.recipe_tree.favorite.remaining", quantityText(remaining)).withStyle(ChatFormatting.GRAY));
-                tooltip.add(Component.translatable("advancedjei.recipe_tree.favorite.obtained", quantityText(owned), quantityText(total)).withStyle(ChatFormatting.GRAY));
+                tooltip.add(Component.translatable("advancedjei.recipe_tree.favorite.obtained", amount(owned), quantityText(total)).withStyle(ChatFormatting.GRAY));
             }
             if (step != null && canFold(group)) {
                 tooltip.add(Component.translatable("advancedjei.chain.recipe_fold", AdvancedKeys.FOLD.getTranslatedKeyMessage()).withStyle(ChatFormatting.GRAY));
@@ -657,7 +663,7 @@ public final class RecipeTreeFavorites {
                 : step.alternatives();
         }
 
-        private String quantityText(long units) {
+        private String quantityText(PlannerAmount units) {
             ItemStack source = sourceStack();
             if (!source.isEmpty() && FluidRecipeIntegration.fluidKey(source).isPresent()) {
                 return FluidRecipeIntegration.formatAmount(FluidRecipeIntegration.amountForUnits(source, units));
@@ -677,8 +683,8 @@ public final class RecipeTreeFavorites {
                 : TreeInventory.inventoryAmount(step.alternatives());
         }
 
-        private long total() {
-            return step == null ? cost.required() : group.linked ? step.total() : outputPerCraft;
+        private PlannerAmount total() {
+            return step == null ? cost.required() : group.linked ? step.total() : PlannerAmount.of(outputPerCraft);
         }
 
     }

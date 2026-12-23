@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.tree;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Analysis;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Cost;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.CraftStep;
@@ -31,7 +33,7 @@ public final class RecipeTree {
     private final Map<String, String> resolutions = new HashMap<>();
     private final Map<String, String> inputSelections = new HashMap<>();
     private RecipeTreeNode root;
-    private long batches = 1;
+    private PlannerAmount batches = PlannerAmount.ONE;
     private boolean craftingMode;
     private Analysis cachedAnalysis;
     private List<CraftStep> cachedCraftingSteps;
@@ -131,13 +133,13 @@ public final class RecipeTree {
         return root;
     }
 
-    public long batches() {
+    public PlannerAmount batches() {
         return batches;
     }
 
-    public void setBatches(long batches) {
-        long clamped = Math.max(1, Math.min(1_000_000L, batches));
-        if (this.batches != clamped) {
+    public void setBatches(PlannerAmount batches) {
+        PlannerAmount clamped = TreeAmounts.order(batches);
+        if (!this.batches.equals(clamped)) {
             invalidateCyclePlan();
             this.batches = clamped;
             invalidateAnalysis();
@@ -339,8 +341,8 @@ public final class RecipeTree {
         indexChainNodes(root);
     }
 
-    public long idealBatch() {
-        return Math.max(1, idealBatch(root, 1, 1));
+    public PlannerAmount idealBatch() {
+        return TreeAmounts.order(idealBatch(root, PlannerAmount.ONE, PlannerAmount.ONE));
     }
 
     public Analysis analyze() {
@@ -355,7 +357,7 @@ public final class RecipeTree {
         Map<String, MutableCost> totalRemainders = new LinkedHashMap<>();
         resetProgress(root);
         resetAmounts(root);
-        long rootUnits = TreeMath.safeMultiply(rootStack.getCount(), batches);
+        PlannerAmount rootUnits = batches.multiply(rootStack.getCount());
         calculatePlan(root, rootUnits, totalCosts, totalRemainders);
 
         Map<String, MutableCost> missingCosts = new LinkedHashMap<>();
@@ -369,15 +371,15 @@ public final class RecipeTree {
         for (Map.Entry<String, MutableCost> entry : totalCosts.entrySet()) {
             MutableCost total = entry.getValue();
             MutableCost missingCost = craftingMode ? missingCosts.get(entry.getKey()) : null;
-            long missing = craftingMode ? (missingCost == null ? 0 : missingCost.amount) : total.amount;
+            PlannerAmount missing = craftingMode ? (missingCost == null ? PlannerAmount.ZERO : missingCost.amount) : total.amount;
             long supplied = craftingMode ? TreeInventory.inventoryAmount(total.alternatives, inventoryAmounts) : 0;
             costs.add(new Cost(total.stack, total.alternatives, total.amount, supplied, missing));
         }
 
         List<Cost> leftovers = new ArrayList<>(totalRemainders.size());
         for (MutableCost cost : totalRemainders.values()) {
-            if (cost.amount > 0) {
-                leftovers.add(new Cost(cost.stack, cost.alternatives, cost.amount, 0, 0));
+            if (cost.amount.signum() > 0) {
+                leftovers.add(new Cost(cost.stack, cost.alternatives, cost.amount, 0, PlannerAmount.ZERO));
             }
         }
         cachedAnalysis = new Analysis(List.copyOf(costs), List.copyOf(leftovers));
@@ -410,7 +412,7 @@ public final class RecipeTree {
             return Optional.empty();
         }
         analyze();
-        return Optional.of(createCraftStep(node, 1));
+        return Optional.of(createCraftStep(node, PlannerAmount.ONE));
     }
 
     public RecipeTree requestFor(CraftStep target) {
@@ -451,32 +453,33 @@ public final class RecipeTree {
         return level == null ? Long.MIN_VALUE : System.nanoTime() / 50_000_000L;
     }
 
-    private long idealBatch(RecipeTreeNode node, long total, long amount) {
+    private PlannerAmount idealBatch(RecipeTreeNode node, PlannerAmount total, PlannerAmount amount) {
         if (node == null || node.recipe == null) {
             return total;
         }
         long divisor = node.duplicatesTemplate() ? 1 : node.recipe.outputAmount(node.ingredientKey);
         if (divisor > 0) {
-            long multiple = divisor / TreeMath.gcd(divisor, amount);
-            total = TreeMath.safeMultiply(total, multiple / TreeMath.gcd(total, multiple));
+            PlannerAmount output = PlannerAmount.of(divisor);
+            PlannerAmount multiple = output.divide(output.gcd(amount));
+            total = total.multiply(multiple.divide(total.gcd(multiple))).min(TreeAmounts.MAX);
         }
         for (RecipeTreeNode child : node.children) {
-            total = idealBatch(child, total, TreeMath.safeMultiply(amount, child.stack.getCount()));
+            total = idealBatch(child, total, amount.multiply(child.stack.getCount()));
         }
         return total;
     }
 
     private void calculatePlan(
         RecipeTreeNode node,
-        long desired,
+        PlannerAmount desired,
         Map<String, MutableCost> costs,
         Map<String, MutableCost> remainders
     ) {
         node.amount = desired;
-        long remaining = CostLedger.consumeForNode(remainders, node, desired);
+        PlannerAmount remaining = CostLedger.consumeForNode(remainders, node, desired);
         RecipeSnapshot recipe = node.recipe;
-        if (remaining <= 0) {
-            node.crafts = 0;
+        if (remaining.signum() <= 0) {
+            node.crafts = PlannerAmount.ZERO;
             return;
         }
         if (recipe == null || node.children.isEmpty()) {
@@ -485,44 +488,44 @@ public final class RecipeTree {
         }
 
         if (node.duplicatesTemplate()) {
-            node.crafts = remaining - 1;
+            node.crafts = remaining.subtract(1);
             for (RecipeTreeNode child : node.children) {
-                long count = child.ingredientKey.equals(node.ingredientKey) ? 1
-                    : TreeMath.safeMultiply(child.stack.getCount(), node.crafts);
-                if (count > 0) calculatePlan(child, count, costs, remainders);
+                PlannerAmount count = child.ingredientKey.equals(node.ingredientKey) ? PlannerAmount.ONE
+                    : node.crafts.multiply(child.stack.getCount());
+                if (count.signum() > 0) calculatePlan(child, count, costs, remainders);
             }
             return;
         }
         long outputAmount = recipe.outputAmount(node.ingredientKey);
-        long crafts = TreeMath.ceilDiv(remaining, outputAmount);
+        PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, outputAmount)));
         node.crafts = crafts;
         for (RecipeTreeNode child : node.children) {
-            calculatePlan(child, TreeMath.safeMultiply(child.stack.getCount(), crafts), costs, remainders);
+            calculatePlan(child, crafts.multiply(child.stack.getCount()), costs, remainders);
         }
 
-        long surplus = TreeMath.safeMultiply(crafts, outputAmount) - remaining;
+        PlannerAmount surplus = crafts.multiply(outputAmount).subtract(remaining);
         CostLedger.add(remainders, node.stack, surplus);
         for (ItemStack output : recipe.outputsFor(node.ingredientKey)) {
             if (!IngredientKeys.ingredientKey(output).equals(node.ingredientKey)) {
-                CostLedger.add(remainders, output, TreeMath.safeMultiply(output.getCount(), crafts));
+                CostLedger.add(remainders, output, crafts.multiply(output.getCount()));
             }
         }
     }
 
     private void calculateProgress(
         RecipeTreeNode node,
-        long desired,
+        PlannerAmount desired,
         Map<String, MutableCost> available,
         Map<String, MutableCost> missingCosts
     ) {
-        long remaining = CostLedger.consumeForNode(available, node, desired);
+        PlannerAmount remaining = CostLedger.consumeForNode(available, node, desired);
         node.remaining = remaining;
-        long supplied = desired - remaining;
-        if (remaining <= 0) {
+        boolean supplied = desired.compareTo(remaining) > 0;
+        if (remaining.signum() <= 0) {
             complete(node);
             return;
         }
-        node.progress = supplied > 0 ? Progress.PARTIAL : Progress.UNSTARTED;
+        node.progress = supplied ? Progress.PARTIAL : Progress.UNSTARTED;
         RecipeSnapshot recipe = node.recipe;
         if (recipe == null || node.children.isEmpty()) {
             CostLedger.addCost(missingCosts, node, remaining);
@@ -530,27 +533,27 @@ public final class RecipeTree {
         }
 
         if (node.duplicatesTemplate()) {
-            long copies = supplied > 0 ? remaining : remaining - 1;
+            PlannerAmount copies = supplied ? remaining : remaining.subtract(1);
             node.remaining = copies;
             for (RecipeTreeNode child : node.children) {
-                long count = child.ingredientKey.equals(node.ingredientKey) ? (supplied > 0 ? 0 : 1)
-                    : TreeMath.safeMultiply(child.stack.getCount(), copies);
-                if (count == 0) complete(child);
+                PlannerAmount count = child.ingredientKey.equals(node.ingredientKey) ? (supplied ? PlannerAmount.ZERO : PlannerAmount.ONE)
+                    : copies.multiply(child.stack.getCount());
+                if (count.isZero()) complete(child);
                 else calculateProgress(child, count, available, missingCosts);
             }
             return;
         }
-        long crafts = TreeMath.ceilDiv(remaining, recipe.outputAmount(node.ingredientKey));
+        PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, recipe.outputAmount(node.ingredientKey))));
         boolean childProgress = false;
         for (RecipeTreeNode child : node.children) {
-            calculateProgress(child, TreeMath.safeMultiply(child.stack.getCount(), crafts), available, missingCosts);
+            calculateProgress(child, crafts.multiply(child.stack.getCount()), available, missingCosts);
             childProgress |= child.progress != Progress.UNSTARTED;
         }
         if (node.progress == Progress.UNSTARTED && childProgress) {
             node.progress = Progress.PARTIAL;
         }
         for (ItemStack output : recipe.outputsFor(node.ingredientKey)) {
-            long produced = TreeMath.safeMultiply(output.getCount(), crafts);
+            PlannerAmount produced = crafts.multiply(output.getCount());
             CostLedger.addSupply(available, output, produced);
         }
         // Consume the requested product once, not once per matching output slot.
@@ -573,19 +576,20 @@ public final class RecipeTree {
         Map<String, MutableCost> inputs = new LinkedHashMap<>();
         for (String path : step.nodePaths()) {
             for (RecipeTreeNode child : chainNodes.get(path).children) {
-                CostLedger.addCost(inputs, child, linked ? child.amount : child.stack.getCount());
+                CostLedger.addCost(inputs, child, linked ? child.amount : PlannerAmount.of(child.stack.getCount()));
             }
             if (!linked) break;
         }
         return inputs.values().stream()
-            .map(input -> new Cost(input.stack, input.alternatives, input.amount, 0, 0))
+            .map(input -> new Cost(input.stack, input.alternatives, input.amount, 0, PlannerAmount.ZERO))
             .toList();
     }
 
     private void collectCraftSteps(RecipeTreeNode node, Map<String, MutableCraftStep> steps, boolean missingOnly) {
-        if (node.recipe != null && node.crafts > 0 && (!missingOnly || node.remaining > 0)) {
-            long craftBatches = node.remaining > 0
-                ? TreeMath.ceilDiv(node.remaining, node.duplicatesTemplate() ? 1 : node.recipe.outputAmount(node.ingredientKey))
+        if (node.recipe != null && node.crafts.signum() > 0 && (!missingOnly || node.remaining.signum() > 0)) {
+            PlannerAmount craftBatches = node.remaining.signum() > 0
+                ? node.remaining.ceilDiv(PlannerAmount.of(node.duplicatesTemplate() ? 1
+                    : Math.max(1, node.recipe.outputAmount(node.ingredientKey))))
                 : node.crafts;
             addCraftStep(node, craftBatches, steps);
         }
@@ -594,7 +598,7 @@ public final class RecipeTree {
         }
     }
 
-    private void addCraftStep(RecipeTreeNode node, long craftBatches, Map<String, MutableCraftStep> steps) {
+    private void addCraftStep(RecipeTreeNode node, PlannerAmount craftBatches, Map<String, MutableCraftStep> steps) {
         List<String> selectedInputs = selectedInputsFor(node);
         String signature = node.recipe.ref().key() + "|" + node.ingredientKey + "|"
             + String.join(",", selectedInputs);
@@ -604,9 +608,9 @@ public final class RecipeTree {
             steps.put(signature, new MutableCraftStep(node, alternatives, selectedInputs, craftBatches));
         } else {
             step.mergeAlternatives(alternatives);
-            step.batches = TreeMath.safeAdd(step.batches, craftBatches);
-            step.remaining = TreeMath.safeAdd(step.remaining, node.remaining);
-            step.total = TreeMath.safeAdd(step.total, node.amount);
+            step.batches = step.batches.add(craftBatches);
+            step.remaining = step.remaining.add(node.remaining);
+            step.total = step.total.add(node.amount);
             step.nodePaths.add(node.path);
             if (step.progress != node.progress) {
                 step.progress = Progress.PARTIAL;
@@ -632,7 +636,7 @@ public final class RecipeTree {
         return selectedInputs;
     }
 
-    private CraftStep createCraftStep(RecipeTreeNode node, long craftBatches) {
+    private CraftStep createCraftStep(RecipeTreeNode node, PlannerAmount craftBatches) {
         return new CraftStep(
             node.recipe.ref(),
             node.stack,
@@ -655,9 +659,9 @@ public final class RecipeTree {
         private final List<ItemStack> alternatives = new ArrayList<>();
         private final Set<String> alternativeKeys = new java.util.HashSet<>();
         private final List<String> selectedInputs;
-        private long batches;
-        private long remaining;
-        private long total;
+        private PlannerAmount batches;
+        private PlannerAmount remaining;
+        private PlannerAmount total;
         private Progress progress;
         private final List<String> nodePaths = new ArrayList<>();
 
@@ -665,7 +669,7 @@ public final class RecipeTree {
             RecipeTreeNode node,
             List<ItemStack> sourceAlternatives,
             List<String> selectedInputs,
-            long craftBatches
+            PlannerAmount craftBatches
         ) {
             this.recipe = node.recipe.ref();
             this.stack = node.stack;
@@ -726,14 +730,14 @@ public final class RecipeTree {
         RecipeRef rootRef,
         String outputKey,
         int outputCount,
-        long batches,
+        PlannerAmount batches,
         boolean craftingMode
     ) {
         return restore(rootRef, outputKey, outputCount, batches, craftingMode, false);
     }
 
     public static Optional<RecipeTree> restore(RecipeRef rootRef, String outputKey, int outputCount,
-                                  long batches, boolean craftingMode, boolean manual) {
+                                  PlannerAmount batches, boolean craftingMode, boolean manual) {
         return restore(rootRef, outputKey, outputCount, batches, craftingMode, manual, null, null, false);
     }
 
@@ -741,7 +745,7 @@ public final class RecipeTree {
         RecipeRef rootRef,
         String outputKey,
         int outputCount,
-        long batches,
+        PlannerAmount batches,
         boolean craftingMode,
         boolean manual,
         Map<String, String> restoredResolutions,
@@ -764,7 +768,7 @@ public final class RecipeTree {
             output.setCount(Math.min(output.getMaxStackSize(), outputCount));
         }
         RecipeTree restored = new RecipeTree(rootSnapshot, output, manual, false);
-        restored.batches = Math.max(1, Math.min(1_000_000L, batches));
+        restored.batches = TreeAmounts.order(batches);
         restored.craftingMode = craftingMode;
         if (restoredResolutions != null) {
             restored.resolutions.putAll(restoredResolutions);
@@ -778,14 +782,14 @@ public final class RecipeTree {
     }
 
     private static void resetAmounts(RecipeTreeNode node) {
-        node.amount = 0;
+        node.amount = PlannerAmount.ZERO;
         for (RecipeTreeNode child : node.children) resetAmounts(child);
     }
 
     private static void resetProgress(RecipeTreeNode node) {
         node.progress = Progress.UNSTARTED;
-        node.crafts = 0;
-        node.remaining = 0;
+        node.crafts = PlannerAmount.ZERO;
+        node.remaining = PlannerAmount.ZERO;
         for (RecipeTreeNode child : node.children) {
             resetProgress(child);
         }

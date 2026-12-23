@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.ui;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Cost;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTreeNode;
@@ -46,10 +48,10 @@ final class RecipeTreeFormat {
             return 0xFFFFFFFF;
         }
         boolean fluid = FluidRecipeIntegration.treeFluid(cost.stack()).isPresent();
-        long required = fluid
+        PlannerAmount required = fluid
             ? FluidRecipeIntegration.amountForUnits(cost.stack(), cost.required())
             : cost.required();
-        return cost.supplied() >= required ? 0xFF55FFAA : 0xFFFF5555;
+        return required.compareTo(PlannerAmount.of(cost.supplied())) <= 0 ? 0xFF55FFAA : 0xFFFF5555;
     }
 
     static String costText(Cost cost, boolean leftover) {
@@ -58,31 +60,40 @@ final class RecipeTreeFormat {
         if (!leftover && tree != null && tree.craftingMode()) {
             String supplied = fluid
                 ? FluidRecipeIntegration.formatAmount(cost.supplied())
-                : quantityText(cost.stack(), cost.supplied(), false);
+                : formatNumber(cost.supplied());
             return supplied
                 + "/" + quantityText(cost.stack(), cost.required(), fluid);
         }
-        return !fluid && cost.required() == 1
+        return !fluid && cost.required().equals(PlannerAmount.ONE)
             ? ""
             : quantityText(cost.stack(), cost.required(), fluid);
     }
 
-    static String formatNodeAmount(ItemStack stack, long amount) {
+    static String formatNodeAmount(ItemStack stack, PlannerAmount amount) {
         boolean fluid = FluidRecipeIntegration.treeFluid(stack).isPresent();
-        if (!fluid && amount == 1) {
+        if (!fluid && amount.equals(PlannerAmount.ONE)) {
             return "";
         }
         return quantityText(stack, amount, fluid);
     }
 
-    private static String quantityText(ItemStack stack, long units, boolean fluid) {
+    private static String quantityText(ItemStack stack, PlannerAmount units, boolean fluid) {
         if (fluid) {
             return FluidRecipeIntegration.formatAmount(FluidRecipeIntegration.amountForUnits(stack, units));
         }
-        return formatNumber(units);
+        return units.fitsLong() ? formatNumber(units.longValue()) : TreeAmounts.compact(units);
     }
 
     static String formatNumber(long amount) {
+        if (amount >= 1_000_000_000_000_000_000L) {
+            return trim(amount / 1e18) + "E";
+        }
+        if (amount >= 1_000_000_000_000_000L) {
+            return trim(amount / 1e15) + "P";
+        }
+        if (amount >= 1_000_000_000_000L) {
+            return trim(amount / 1e12) + "T";
+        }
         if (amount >= 1_000_000_000L) {
             return trim(amount / 1_000_000_000.0) + "B";
         }

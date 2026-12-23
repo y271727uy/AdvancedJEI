@@ -20,7 +20,7 @@ final class TransferBatches {
     }
 
     static ResolvedPlan resolve(CraftStep step) {
-        long requested = step == null ? 0 : step.batches();
+        long requested = step == null ? 0 : step.batches().longValueSaturated();
         if (step == null || requested <= 0) {
             return null;
         }

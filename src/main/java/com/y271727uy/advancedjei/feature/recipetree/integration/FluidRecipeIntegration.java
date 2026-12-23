@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.integration;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.google.common.collect.MapMaker;
 import com.y271727uy.advancedjei.feature.ingredientdirectory.jei.DirectoryRecipePlugin;
 
@@ -403,28 +405,22 @@ public final class FluidRecipeIntegration {
      * to 1500 mB rather than 3000 mB.
      */
     public static long amountForUnits(ItemStack stack, long units) {
-        if (stack == null || stack.isEmpty() || units <= 0) {
-            return 0;
+        return units <= 0 ? 0 : amountForUnits(stack, PlannerAmount.of(units)).longValueSaturated();
+    }
+
+    public static PlannerAmount amountForUnits(ItemStack stack, PlannerAmount units) {
+        if (stack == null || stack.isEmpty() || units.signum() <= 0) {
+            return PlannerAmount.ZERO;
         }
         FluidStack fluid = rawTreeFluid(stack);
         if (fluid == null) {
             Optional<FluidStack> value = displayFluid(stack);
             if (value.isEmpty()) {
-                return 0;
+                return PlannerAmount.ZERO;
             }
             fluid = value.get();
         }
-        long denominator = Math.max(1, stack.getCount());
-        long numerator;
-        try {
-            numerator = Math.multiplyExact((long) fluid.getAmount(), units);
-        } catch (ArithmeticException overflow) {
-            return Long.MAX_VALUE;
-        }
-        if (numerator > Long.MAX_VALUE - (denominator - 1L)) {
-            return Long.MAX_VALUE;
-        }
-        return (numerator + denominator - 1L) / denominator;
+        return units.multiply(fluid.getAmount()).ceilDiv(PlannerAmount.of(Math.max(1, stack.getCount())));
     }
 
     /** Formats fluid quantities using JEI-style mB below one bucket and B above it. */
@@ -435,6 +431,14 @@ public final class FluidRecipeIntegration {
         }
         return String.format(Locale.ROOT, "%.1fB",
             value / (double) net.minecraftforge.fluids.FluidType.BUCKET_VOLUME);
+    }
+
+    public static String formatAmount(PlannerAmount millibuckets) {
+        if (millibuckets.fitsLong()) {
+            return formatAmount(millibuckets.longValue());
+        }
+        return TreeAmounts.compact(millibuckets.divide(
+            PlannerAmount.of(net.minecraftforge.fluids.FluidType.BUCKET_VOLUME))) + "B";
     }
 
     public static Optional<IFocus<FluidStack>> createOutputFocus(IJeiRuntime runtime, ItemStack stack) {

@@ -1,7 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.tree;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
-import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.advancedjei.feature.recipetree.integration.FluidRecipeIntegration;
 import net.minecraft.world.item.ItemStack;
@@ -12,8 +12,8 @@ public final class CostLedger {
     private CostLedger() {
     }
 
-    static void add(Map<String, MutableCost> map, ItemStack stack, long amount) {
-        if (stack == null || stack.isEmpty() || amount <= 0) {
+    static void add(Map<String, MutableCost> map, ItemStack stack, PlannerAmount amount) {
+        if (stack == null || stack.isEmpty() || amount.signum() <= 0) {
             return;
         }
         String key = IngredientKeys.ingredientKey(stack);
@@ -21,12 +21,12 @@ public final class CostLedger {
         if (cost == null) {
             map.put(key, new MutableCost(stack, amount));
         } else {
-            cost.amount = TreeMath.safeAdd(cost.amount, amount);
+            cost.amount = cost.amount.add(amount);
         }
     }
 
     /** Adds inventory/planner supply using mB for fluids and units for items. */
-    public static void addSupply(Map<String, MutableCost> map, ItemStack stack, long units) {
+    public static void addSupply(Map<String, MutableCost> map, ItemStack stack, PlannerAmount units) {
         add(map, stack, TreeStacks.mapAmount(stack, units));
         // A filled container can satisfy a fluid ingredient as well as an
         // explicit bucket ingredient. Keep both keys in the planning map so
@@ -38,8 +38,8 @@ public final class CostLedger {
         }
     }
 
-    static void addCost(Map<String, MutableCost> map, RecipeTreeNode node, long amount) {
-        if (node == null || amount <= 0) {
+    static void addCost(Map<String, MutableCost> map, RecipeTreeNode node, PlannerAmount amount) {
+        if (node == null || amount.signum() <= 0) {
             return;
         }
         List<ItemStack> alternatives = node.explicitChoice
@@ -50,26 +50,26 @@ public final class CostLedger {
         if (cost == null) {
             map.put(key, new MutableCost(node.stack, alternatives, amount));
         } else {
-            cost.amount = TreeMath.safeAdd(cost.amount, amount);
+            cost.amount = cost.amount.add(amount);
         }
     }
 
-    static long consumeForNode(Map<String, MutableCost> map, RecipeTreeNode node, long desired) {
-        if (node == null || desired <= 0) {
+    static PlannerAmount consumeForNode(Map<String, MutableCost> map, RecipeTreeNode node, PlannerAmount desired) {
+        if (node == null || desired.signum() <= 0) {
             return desired;
         }
         if (FluidRecipeIntegration.fluidKey(node.stack).isPresent()) {
             long perUnit = Math.max(1L, FluidRecipeIntegration.amountForUnits(node.stack, 1));
-            long desiredAmount = TreeStacks.mapAmount(node.stack, desired);
-            long remainingAmount = consume(map, node.ingredientKey, desiredAmount);
-            return remainingAmount <= 0 ? 0 : TreeMath.ceilDiv(remainingAmount, perUnit);
+            PlannerAmount desiredAmount = TreeStacks.mapAmount(node.stack, desired);
+            PlannerAmount remainingAmount = consume(map, node.ingredientKey, desiredAmount);
+            return remainingAmount.signum() <= 0 ? PlannerAmount.ZERO : remainingAmount.ceilDiv(PlannerAmount.of(perUnit));
         }
-        long remaining = consume(map, node.ingredientKey, desired);
-        if (!node.explicitChoice && remaining > 0) {
+        PlannerAmount remaining = consume(map, node.ingredientKey, desired);
+        if (!node.explicitChoice && remaining.signum() > 0) {
             for (String key : node.alternativeKeys()) {
                 if (!key.equals(node.ingredientKey)) {
                     remaining = consume(map, key, remaining);
-                    if (remaining <= 0) {
+                    if (remaining.signum() <= 0) {
                         break;
                     }
                 }
@@ -78,16 +78,16 @@ public final class CostLedger {
         return remaining;
     }
 
-    static long consume(Map<String, MutableCost> map, String key, long desired) {
+    static PlannerAmount consume(Map<String, MutableCost> map, String key, PlannerAmount desired) {
         MutableCost cost = map.get(key);
-        if (cost == null || desired <= 0) {
+        if (cost == null || desired.signum() <= 0) {
             return desired;
         }
-        long used = Math.min(desired, cost.amount);
-        cost.amount -= used;
-        if (cost.amount <= 0) {
+        PlannerAmount used = desired.min(cost.amount);
+        cost.amount = cost.amount.subtract(used);
+        if (cost.amount.signum() <= 0) {
             map.remove(key);
         }
-        return desired - used;
+        return desired.subtract(used);
     }
 }

@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.util;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.integration.FluidRecipeIntegration;
 import net.minecraft.world.item.ItemStack;
 
@@ -26,6 +27,14 @@ public final class TreeStacks {
             return FluidRecipeIntegration.amountForUnits(stack, units);
         }
         return units;
+    }
+
+    public static PlannerAmount mapAmount(ItemStack stack, PlannerAmount units) {
+        if (stack == null || stack.isEmpty() || units.signum() <= 0) {
+            return PlannerAmount.ZERO;
+        }
+        return FluidRecipeIntegration.treeFluid(stack).isPresent()
+            ? FluidRecipeIntegration.amountForUnits(stack, units) : units;
     }
 
     public static long requiredMapAmount(ItemStack stack) {

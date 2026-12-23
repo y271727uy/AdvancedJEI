@@ -8,9 +8,9 @@ final class CraftBatch {
     static final int MAX_SIZE = 64;
 
     // Additional copies of a fully consumed, repeatable recipe chain.
-    static int copies(int remaining, int yieldCount, int freeOperations, int length,
+    static int copies(long remaining, int yieldCount, int freeOperations, int length,
                       int[] consumed, int[] available) {
-        int copies = Math.min((remaining + yieldCount - 1) / yieldCount,
+        int copies = (int) Math.min((remaining - 1) / yieldCount + 1,
             Math.min(MAX_SIZE - 1, freeOperations / length));
         boolean usesMaterials = false;
         for (int i = 0; i < consumed.length; i++) {

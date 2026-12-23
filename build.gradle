@@ -159,6 +159,11 @@ dependencies {
         modLocalRuntime "net.mezzdev.config:mezz_config_gui-${minecraft_version}-forge:${mezz_config_gui_version}"
     }
 
+    // Large stacks for stress tests: gradlew runClient -PwithBiggerStacks=true
+    if (providers.gradleProperty("withBiggerStacks").map { it.toBoolean() }.getOrElse(false)) {
+        modLocalRuntime "maven.modrinth:biggerstacks:1.20.1-2026.06.17"
+    }
+
 
     compileOnly 'org.jetbrains:annotations:24.1.0'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'

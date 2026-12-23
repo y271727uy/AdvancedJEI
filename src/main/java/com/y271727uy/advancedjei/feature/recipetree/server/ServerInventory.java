@@ -70,16 +70,34 @@ final class ServerInventory {
         return target.getItem().getCount() == count && ItemStack.isSameItemSameTags(target.getItem(), wanted);
     }
 
+    static long count(ServerPlayer player, ItemStack wanted) {
+        long count = 0;
+        for (ItemStack stack : snapshot(player)) if (ItemStack.isSameItemSameTags(stack, wanted)) count += stack.getCount();
+        return count;
+    }
+
+    static long remove(ServerPlayer player, ItemStack wanted, long count) {
+        long left = count;
+        for (Slot source : player.containerMenu.slots) {
+            if (left == 0) break;
+            if (!usable(player, source) || !ItemStack.isSameItemSameTags(source.getItem(), wanted)) continue;
+            int most = (int) Math.min(left, Integer.MAX_VALUE);
+            left -= source.safeTake(most, most, player).getCount();
+        }
+        return count - left;
+    }
+
     static boolean fits(ServerPlayer player, ItemStack output) {
         return capacity(player, output) >= output.getCount();
     }
 
     static int capacity(ServerPlayer player, ItemStack output) {
-        int space = 0;
+        // Mods allow stacks of a billion items.
+        long space = 0;
         for (var stack : player.getInventory().items) {
             if (stack.isEmpty()) space += output.getMaxStackSize();
             else if (ItemStack.isSameItemSameTags(stack, output)) space += Math.max(0, stack.getMaxStackSize() - stack.getCount());
         }
-        return space;
+        return (int) Math.min(Integer.MAX_VALUE, space);
     }
 }

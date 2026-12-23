@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.storage;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.google.gson.Gson;
@@ -42,7 +43,7 @@ public final class BookmarkGroupStorage {
         data.addProperty("registry", ref.registryId());
         data.addProperty("output", root.ingredientKey());
         data.addProperty("count", root.stack().getCount());
-        data.addProperty("batches", tree.batches());
+        data.addProperty("batches", tree.batches().toBigInteger());
         data.addProperty("explicitOutput", root.explicitChoice());
         data.add("recipes", GSON.toJsonTree(tree.recipeChoices()));
         data.add("inputs", GSON.toJsonTree(tree.inputChoices()));
@@ -76,7 +77,7 @@ public final class BookmarkGroupStorage {
                 .findFirst().orElse(null));
         if (ref == null) return null;
         int count = data.has("count") ? Math.max(1, data.get("count").getAsInt()) : 1;
-        long batches = data.has("batches") ? data.get("batches").getAsLong() : 1;
+        var batches = data.has("batches") ? PlannerAmount.of(data.get("batches").getAsBigInteger()) : PlannerAmount.ONE;
         var tree = RecipeTree.restore(
             ref,
             output,

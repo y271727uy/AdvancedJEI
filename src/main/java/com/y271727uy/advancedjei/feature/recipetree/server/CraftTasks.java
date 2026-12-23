@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.server;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
 import com.y271727uy.advancedjei.AdvancedJEI;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -23,6 +24,10 @@ public final class CraftTasks {
     private static final Map<UUID, Deque<CraftTasks>> TASKS = new HashMap<>();
     private static final ForgeConfigSpec.Builder SPEC = new ForgeConfigSpec.Builder();
     private static final ForgeConfigSpec.BooleanValue ENABLED = SPEC.define("automaticCrafting", true);
+    private static final ForgeConfigSpec.BooleanValue COMBINED = SPEC
+        .comment("Settle many equal crafts at once. Much faster for large orders, but other mods see a single",
+            "crafting event for all of them. Turn this off if they grant something for every craft.")
+        .define("combinedCrafting", true);
     // No delay between batches. Yield between operations to bound main-thread work.
     private static final long WORK_NANOS = 2_000_000L;
     private static final long SERVER_TICK_BUDGET_NANOS = 3_000_000L;
@@ -45,7 +50,7 @@ public final class CraftTasks {
     private final CraftNetwork.Request request;
     private CraftPlanner planner;
     private final CookingMachine machine = new CookingMachine();
-    private int produced;
+    private long produced;
     private int replans;
     private boolean started;
 
@@ -58,7 +63,7 @@ public final class CraftTasks {
         if (player == null) return;
         var queue = TASKS.get(player.getUUID());
         if (!ENABLED.get() || request.menu() != player.containerMenu.containerId
-            || request.target() < 1 || request.target() > CraftNetwork.MAX_TARGET || request.nodes().isEmpty()
+            || !TreeAmounts.validOrder(request.target()) || request.nodes().isEmpty()
             || (queue != null && (queue.size() >= CraftNetwork.MAX_QUEUE
                 || queue.stream().anyMatch(task -> task.request.id() == request.id())))) {
             reply(player, request.id(), 0, false);
@@ -71,7 +76,11 @@ public final class CraftTasks {
         if (player == null) return;
         var queue = TASKS.get(player.getUUID());
         if (queue == null) return;
-        queue.removeIf(task -> task.request.id() == id);
+        queue.removeIf(task -> {
+            if (task.request.id() != id) return false;
+            task.close();
+            return true;
+        });
         if (queue.isEmpty()) TASKS.remove(player.getUUID());
     }
 
@@ -99,7 +108,7 @@ public final class CraftTasks {
             remainingTickBudget -= Math.max(0L, System.nanoTime() - startNanos);
         }
         if (!ok || (task.planner.ready() && task.planner.operations.isEmpty())) {
-            queue.removeFirst();
+            queue.removeFirst().close();
             if (queue.isEmpty()) TASKS.remove(player.getUUID());
             player.containerMenu.broadcastChanges();
             reply(player, task.request.id(), task.produced, ok);
@@ -126,23 +135,37 @@ public final class CraftTasks {
             var op = planner.operations.peek();
             if (op == null) break;
             if (player.serverLevel().getRecipeManager().byKey(op.recipe().getId()).orElse(null) != op.recipe()) return false;
-            int count = planner.station == null ? 1 : VanillaCraft.batchSize(player, menu, planner);
+            boolean combined = planner.station != null && op.times() > 1 && op.batchable() && COMBINED.get()
+                && VanillaCraft.ordinary(menu, planner.station);
+            int count = planner.station == null ? 1 : combined ? VanillaCraft.combinedSize(player, op)
+                : VanillaCraft.batchSize(player, menu, planner);
             int amount = planner.station == null ? machine.tick(player, menu, op)
+                : combined ? VanillaCraft.craftCombined(player, menu, planner.station, op, count)
                 : VanillaCraft.craft(player, menu, planner.station, op, count);
             if (amount < 0) return false;
             if (amount == 0) break;
             if (op.target()) produced += amount;
-            for (int i = 0; i < count; i++) planner.operations.remove();
+            if (op.times() > 1) {
+                planner.operations.remove();
+                if (op.times() > count) planner.operations.addFirst(op.times(op.times() - count));
+            } else {
+                for (int i = 0; i < count; i++) planner.operations.remove();
+            }
         } while (!planner.operations.isEmpty() && System.nanoTime() - deadline < 0);
         return true;
     }
-    private static void reply(ServerPlayer player, int id, int produced, boolean ok) {
+
+    private void close() { if (planner != null) planner.cancel(); }
+
+    private static void reply(ServerPlayer player, int id, long produced, boolean ok) {
         CraftNetwork.CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CraftNetwork.Result(id, produced, ok));
     }
 
     @SubscribeEvent
     public static void logout(PlayerEvent.PlayerLoggedOutEvent event) {
-        if (event.getEntity() instanceof ServerPlayer player) TASKS.remove(player.getUUID());
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        var queue = TASKS.remove(player.getUUID());
+        if (queue != null) queue.forEach(CraftTasks::close);
     }
 
     @SubscribeEvent
@@ -152,6 +175,7 @@ public final class CraftTasks {
 
     @SubscribeEvent
     public static void stop(ServerStoppedEvent event) {
+        TASKS.values().forEach(queue -> queue.forEach(CraftTasks::close));
         TASKS.clear();
         budgetTick = Integer.MIN_VALUE;
         remainingTickBudget = SERVER_TICK_BUDGET_NANOS;

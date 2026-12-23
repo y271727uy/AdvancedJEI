@@ -1,5 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.tree;
 
+import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Progress;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeSnapshot;
@@ -23,9 +24,9 @@ public final class RecipeTreeNode {
     boolean expanded = true;
     boolean cycle;
     RecipeTreeNode feedback;
-    long amount = 1;
-    long crafts;
-    long remaining;
+    PlannerAmount amount = PlannerAmount.ONE;
+    PlannerAmount crafts = PlannerAmount.ZERO;
+    PlannerAmount remaining = PlannerAmount.ZERO;
     Progress progress = Progress.UNSTARTED;
     int x;
     int y;
@@ -147,15 +148,15 @@ public final class RecipeTreeNode {
         cycle = true;
     }
 
-    public long amount() {
+    public PlannerAmount amount() {
         return amount;
     }
 
-    public long crafts() {
+    public PlannerAmount crafts() {
         return crafts;
     }
 
-    public long remaining() {
+    public PlannerAmount remaining() {
         return remaining;
     }
 
