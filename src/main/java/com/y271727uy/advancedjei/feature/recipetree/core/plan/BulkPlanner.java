@@ -29,7 +29,7 @@ public final class BulkPlanner<K> {
     public record Input<K>(List<K> options, int amount, Object context) {}
 
     /** Recipes with an equal {@code id} never nest inside each other. */
-    public record Recipe<K>(Object id, K output, int yield, List<Input<K>> inputs) {}
+    public record Recipe<K>(Object id, K output, long yield, List<Input<K>> inputs) {}
 
     /** Producers in order of preference. Repeated calls should return the same recipe instances. */
     public interface Book<K> {
@@ -394,17 +394,17 @@ public final class BulkPlanner<K> {
         return place >= 0 && place < stock.length && stock[place] != null ? stock[place] : PlannerAmount.ZERO;
     }
 
-    private static PlannerAmount multiply(PlannerAmount amount, int by) {
+    private static PlannerAmount multiply(PlannerAmount amount, long by) {
         var result = amount.multiply(by);
         if (result.bitLength() > MAX_BITS) throw new ArithmeticException("Amount too large");
         return result;
     }
 
-    private static PlannerAmount divide(PlannerAmount amount, int by) {
+    private static PlannerAmount divide(PlannerAmount amount, long by) {
         return by == 1 ? amount : amount.divide(PlannerAmount.of(by));
     }
 
-    private static PlannerAmount ceilDiv(PlannerAmount amount, int by) {
+    private static PlannerAmount ceilDiv(PlannerAmount amount, long by) {
         return by == 1 ? amount : amount.ceilDiv(PlannerAmount.of(by));
     }
 
@@ -970,7 +970,7 @@ public final class BulkPlanner<K> {
     private PlannerAmount[] amounts(State now, PlannerAmount most) {
         Task task = now.tasks;
         int options = task.port.options.length;
-        int yield = task.source < options ? 1 : task.order.get(task.source - options).source.yield();
+        long yield = task.source < options ? 1 : task.order.get(task.source - options).source.yield();
         // The other sources cannot cover more than this, so anything below the difference is hopeless.
         PlannerAmount others = PlannerAmount.ZERO;
         for (int i = task.source + 1; i < options; i++) others = others.add(stocked(now.stock, task.port.options[i]));

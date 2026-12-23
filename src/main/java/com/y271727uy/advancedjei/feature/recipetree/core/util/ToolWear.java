@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * it is the most seen for one craft, as with tools that only wear out by chance.
  */
 public record ToolWear(int damage, boolean certain) {
-    /** Uses of an item which never wears out. */
+    /** Stands for the uses of an item which never wears out. Orders can be larger, so ask {@link #endless} first. */
     public static final long ENDLESS = 1L << 61;
     // Some items only wear out by chance.
     private static final int PROBES = 32;
@@ -167,6 +167,8 @@ public record ToolWear(int damage, boolean certain) {
         for (var path : changed) if (notes.size() < MAX_NOTES) notes.putIfAbsent(path, new Note(Long.MIN_VALUE, "", true, false));
         return true;
     }
+
+    public boolean endless() { return damage == 0; }
 
     /** Crafts one item is good for. It may break in the last one. */
     public long uses(ItemStack stack) {

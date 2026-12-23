@@ -29,6 +29,7 @@ public final class ToolUses {
     /** Fresh tools needed on their own for so many crafts with {@code each} of them in the grid. */
     public static PlannerAmount tools(ToolWear wear, ItemStack tool, int each, PlannerAmount crafts) {
         if (crafts.signum() <= 0) return PlannerAmount.ZERO;
+        if (wear.endless()) return PlannerAmount.of(each);
         return crafts.multiply(each).ceilDiv(PlannerAmount.of(wear.uses(ToolWear.fresh(tool)))).max(PlannerAmount.of(each));
     }
 
@@ -50,6 +51,11 @@ public final class ToolUses {
             return found;
         });
         int each = tool.stack().getCount();
+        if (wear.endless()) {
+            var more = PlannerAmount.of(each).subtract(pool.tools).max(PlannerAmount.ZERO);
+            pool.tools = pool.tools.add(more);
+            return more;
+        }
         var perTool = PlannerAmount.of(wear.uses(ToolWear.fresh(tool.stack())));
         var needed = crafts.multiply(each);
         var more = needed.subtract(pool.uses).max(PlannerAmount.ZERO).ceilDiv(perTool)

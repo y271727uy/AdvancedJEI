@@ -13,7 +13,7 @@ public final class BulkPlannerCheck {
     private final List<Recipe<String>> recipes = new ArrayList<>();
 
     // Inputs look like "2 iron" or "1 oak|birch".
-    private BulkPlannerCheck recipe(String output, int yield, String... inputs) {
+    private BulkPlannerCheck recipe(String output, long yield, String... inputs) {
         var parsed = new ArrayList<Input<String>>();
         for (String input : inputs) {
             String[] parts = input.split(" ");
@@ -158,6 +158,13 @@ public final class BulkPlannerCheck {
         var endless = new BulkPlannerCheck().recipe("goal", 1, "1 e400");
         for (int i = 1; i <= 400; i++) endless.recipe("e" + i, 1, "9 e" + (i - 1));
         endless.expect(Status.LIMIT, 1, Map.of("e0", Long.MAX_VALUE));
+
+        // A mold counts as many uses. One is enough, also when the rest of the materials has to be split.
+        var mold = new BulkPlannerCheck().recipe("goal", 1, "2 plate|sheet", "1 mold").recipe("mold", 1L << 44, "1 clay", "3 iron")
+            .recipe("plate", 1, "1 iron", "1 mold").recipe("sheet", 2, "3 tin", "1 mold");
+        mold.expect(Status.SUCCESS, 5 * giga, Map.of("clay", 1L, "iron", 6 * giga + 3, "tin", 6 * giga));
+        mold.expect(Status.MISSING, 5 * giga, Map.of("clay", 1L, "iron", 6 * giga + 2, "tin", 6 * giga));
+        mold.expect(Status.MISSING, 5 * giga, Map.of("iron", 20 * giga));
 
         // Stopping at every deadline check gives the same answer, also when routes have to be split.
         var paused = mixed.planner(3, Map.of("gem", 4L, "dust", 2L));

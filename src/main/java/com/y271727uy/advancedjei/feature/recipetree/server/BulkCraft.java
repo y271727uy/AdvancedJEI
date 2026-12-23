@@ -22,6 +22,8 @@ final class BulkCraft {
     }
 
     private static final int MAX_OPERATIONS = 32768;
+    // Uses of a tool made for the order. More crafts than any inventory has materials for, yet small enough to calculate with.
+    private static final long MAX_USES = 1L << 44;
     // One slot of the player's inventory stays free.
     private static final int MAX_SLOTS = 35;
     private static final int MAX_STEPS = 2048;
@@ -84,7 +86,7 @@ final class BulkCraft {
     private static final class Batch {
         final List<Run> crafts = new ArrayList<>();
         final Kind output;
-        final int yield;
+        final long yield;
         final PlannerAmount times;
         // Only for loops: one batch per recipe.
         final GrowthLoops.Lap<Kind> lap;
@@ -321,7 +323,7 @@ final class BulkCraft {
             inputs.add(new BulkPlanner.Input<>(group.options(), amounts[inputs.size()], group));
         }
         Kind made = kind(output);
-        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), made, (int) Math.min(Integer.MAX_VALUE, made.amount(output)), List.copyOf(inputs));
+        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), made, Math.min(MAX_USES, made.amount(output)), List.copyOf(inputs));
         sources.put(result, new Source(recipe, slots));
         return result;
     }
