@@ -170,7 +170,7 @@ dependencies {
     compileOnly(annotationProcessor("io.github.llamalad7:mixinextras-common:${mixinextras_version}"))
     implementation(jarJar("io.github.llamalad7:mixinextras-forge:${mixinextras_version}"))
     // Forge userdev loads plain libraries from its legacy classpath.
-    def computatio = 'com.y271727uy:computatio:0.1.5'
+    def computatio = 'com.y271727uy:computatio:0.1.7'
     implementation(jarJar(computatio))
     additionalRuntimeClasspath(computatio) { transitive = false }
 }

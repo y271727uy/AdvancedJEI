@@ -10,21 +10,17 @@ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 public final class DirectSupplyIndex {
     static final int MIN_RECIPES = 4;
 
-    private final List<RecipeSnapshot> recipes;
     private final MultisetIndex<RecipeSnapshot> index;
     private final String[] keys;
 
-    private DirectSupplyIndex(List<RecipeSnapshot> recipes, MultisetIndex<RecipeSnapshot> index, String[] keys) {
-        this.recipes = recipes;
+    private DirectSupplyIndex(MultisetIndex<RecipeSnapshot> index, String[] keys) {
         this.index = index;
         this.keys = keys;
     }
@@ -63,7 +59,7 @@ public final class DirectSupplyIndex {
         if (index.indexedSize() == 0) {
             return null;
         }
-        return new DirectSupplyIndex(recipes, index, keys.toArray(String[]::new));
+        return new DirectSupplyIndex(index, keys.toArray(String[]::new));
     }
 
     List<RecipeSnapshot> possible(Map<String, Long> available) {
@@ -82,21 +78,6 @@ public final class DirectSupplyIndex {
                 stock.set(id, amount);
             }
         }
-        List<RecipeSnapshot> matches = index.findAll(stock, recipe -> true);
-        if (matches.size() <= 1) {
-            return matches;
-        }
-        if (matches.size() == recipes.size()) {
-            return recipes;
-        }
-        Set<RecipeSnapshot> kept = Collections.newSetFromMap(new IdentityHashMap<>(matches.size() * 2));
-        kept.addAll(matches);
-        List<RecipeSnapshot> ordered = new ArrayList<>(matches.size());
-        for (RecipeSnapshot recipe : recipes) {
-            if (kept.contains(recipe)) {
-                ordered.add(recipe);
-            }
-        }
-        return ordered;
+        return index.findAllInOrder(stock, recipe -> true);
     }
 }

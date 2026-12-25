@@ -9,8 +9,10 @@ import com.y271727uy.computatio.api.cycle.CycleLimits;
 import com.y271727uy.computatio.api.cycle.CycleProblem;
 import com.y271727uy.computatio.api.cycle.CycleStatus;
 import com.y271727uy.computatio.api.graph.Graphs;
+import com.y271727uy.computatio.api.implicatio.Implicatio;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -19,12 +21,26 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 
 /**
  * Finds recipes which multiply a material by feeding it back, such as copying a template. BulkPlanner never lets a
  * recipe feed itself. So one lap of such a loop becomes a single recipe that takes the outside materials and yields
  * the net gain. What the loop needs to get started has to be in stock, and is still there after every lap.
+ *
+ * <p>The search for a loop has an allowance, and whether that lasts can depend on the order of the recipes. So the
+ * order is fixed: the ordered recipe first, then the others as the recipe book was asked for them. An unlucky order
+ * can take hundreds of times as long as another. So each try is short, and what remains undecided gets a longer one
+ * with recipes and materials shuffled, the same way every time. Tries are measured in steps, not time, to give the
+ * same result on a slow or busy computer.
+ *
+ * <p>This used to follow an IdentityHashMap, whose order changes from run to run. That was simple and fast, and it is
+ * still right to tell inputs apart by instance. By chance it even found loops which the natural order misses, hence
+ * the shuffling. But the same order of the player could find a loop at one time and none at the next. It was easy to
+ * overlook: only loops at the very edge of the allowance are affected, 2 of 2120 random books, nothing fails visibly,
+ * and tests with strings as materials hide that sets of materials without a hashCode of their own have no fixed order
+ * either.
  */
 public final class GrowthLoops<K> {
     /** Run {@code part} {@code count} times in a row. */
@@ -40,11 +56,18 @@ public final class GrowthLoops<K> {
     private static final int MAX_VARIANTS = 128;
     private static final int MAX_GOALS = 16;
     private static final int MAX_LAP = 256;
+    // How many orders of recipes and materials to try, the natural one included.
+    private static final int ORDERS = 3;
+    // Steps for the first try at a material, doubled for each further order. Most need fewer than a thousand.
+    private static final long TRY_WORK = 10_000;
     // More than this is never needed to get started.
     private static final long MAX_SEED = 64;
 
     // A recipe with its flexible inputs settled as far as the loop is concerned. Null means an outside material.
     private record Variant<K>(Recipe<K> recipe, List<K> inside) {}
+
+    // A search which ran out of its allowance.
+    private record Open<K>(List<Variant<K>> variants, Set<K> members, K goal) {}
 
     private final Map<Input<K>, List<Recipe<K>>> known;
     private final Recipe<K> root;
@@ -58,6 +81,8 @@ public final class GrowthLoops<K> {
     private final List<Recipe<K>> usable = new ArrayList<>();
     private final Set<K> reachable = new HashSet<>();
     private final List<Set<K>> groups = new ArrayList<>();
+    private final List<Open<K>> undecided = new ArrayList<>();
+    private long allowance = TRY_WORK;
 
     /** {@code known} is every answer of the recipe book so far. */
     public GrowthLoops(Map<Input<K>, List<Recipe<K>>> known, Recipe<K> root, Map<K, Long> stock) {
@@ -69,19 +94,19 @@ public final class GrowthLoops<K> {
     /** Quick check whether {@link #find} has anything to look at. */
     public boolean possible() {
         Set<Recipe<K>> recipes = Collections.newSetFromMap(new IdentityHashMap<>());
-        var waiting = new ArrayList<Recipe<K>>();
-        recipes.add(root);
-        waiting.add(root);
-        for (var each : known.values()) for (var recipe : each) if (recipes.add(recipe)) waiting.add(recipe);
-        stock.forEach((key, held) -> { if (held > 0) reachable.add(key); });
-        for (int before = -1; before != usable.size(); ) {
-            before = usable.size();
-            waiting.removeIf(recipe -> {
-                for (var input : recipe.inputs()) if (input.options().stream().noneMatch(reachable::contains)) return false;
-                reachable.add(recipe.output());
-                return usable.add(recipe);
-            });
+        var all = new ArrayList<>(List.of(root));
+        for (var each : known.values()) all.addAll(each);
+        var routes = Implicatio.<K, Recipe<K>>builder();
+        for (var recipe : all) if (recipes.add(recipe)) {
+            routes.edge(recipe, recipe.inputs().stream().map(Input::options).toList(), List.of(recipe.output()));
         }
+        stock.forEach((key, held) -> { if (held > 0) reachable.add(key); });
+        var reach = routes.build().reach(reachable);
+        reachable.addAll(reach.nodes());
+        // The order in which recipes were reached depends on the hashes of the materials.
+        Set<Recipe<K>> reached = Collections.newSetFromMap(new IdentityHashMap<>());
+        reached.addAll(reach.edges());
+        for (var recipe : all) if (reached.remove(recipe)) usable.add(recipe);
         var uses = new LinkedHashMap<K, Set<K>>();
         for (var recipe : usable) for (var input : recipe.inputs()) for (K option : input.options()) {
             if (reachable.contains(option)) uses.computeIfAbsent(option, key -> new LinkedHashSet<>()).add(recipe.output());
@@ -129,7 +154,28 @@ public final class GrowthLoops<K> {
 
     /** False if there is nothing to gain. Call {@link #possible} first. */
     public boolean find(CycleCheck check) throws InterruptedException {
+        // Shared by all tries, so other orders come last and cannot take anything away from the first ones.
         var budget = CycleBudget.of(check, CycleBudget.DEFAULT_MAX_WORK, MAX_NANOS, System::nanoTime);
+        search(check, budget);
+        for (int order = 1; order < ORDERS && !undecided.isEmpty(); order++) {
+            var open = List.copyOf(undecided);
+            undecided.clear();
+            allowance *= 2;
+            for (var each : open) {
+                solve(arrange(each.variants(), order), new LinkedHashSet<>(arrange(each.members(), order)), each.goal(), budget);
+            }
+        }
+        return !laps.isEmpty();
+    }
+
+    // Shuffled, but the same way every time. Merely turning the order around hardly changes the search.
+    private static <T> List<T> arrange(Collection<T> source, int order) {
+        var result = new ArrayList<>(source);
+        Collections.shuffle(result, new Random(order));
+        return result;
+    }
+
+    private void search(CycleCheck check, CycleBudget budget) throws InterruptedException {
         int goals = 0;
         for (var members : groups) {
             check.checkpoint();
@@ -152,15 +198,13 @@ public final class GrowthLoops<K> {
                 for (var input : recipe.inputs()) for (K option : input.options()) if (members.contains(option)) wanted.add(option);
             }
             for (K goal : wanted) {
-                if (++goals > MAX_GOALS) return !laps.isEmpty();
+                if (++goals > MAX_GOALS) return;
                 // The player ordered this very recipe, so others may not make the goal.
                 var allowed = goal.equals(root.output()) ? variants.stream()
                     .filter(each -> each.recipe() == root || !each.recipe().output().equals(goal)).toList() : variants;
-                var order = solve(allowed, members, goal, budget);
-                if (order != null) offer(lap(allowed, order, goal));
+                solve(allowed, members, goal, budget);
             }
         }
-        return !laps.isEmpty();
     }
 
     private void offer(Lap<K> lap) {
@@ -205,7 +249,7 @@ public final class GrowthLoops<K> {
     }
 
     // Outside materials do not matter here. Whether there are enough of them is for the planner to find out.
-    private List<Integer> solve(List<Variant<K>> variants, Set<K> members, K goal, CycleBudget budget) throws InterruptedException {
+    private void solve(List<Variant<K>> variants, Set<K> members, K goal, CycleBudget budget) throws InterruptedException {
         var problem = CycleProblem.<K, Integer>builder();
         members.forEach(problem::member);
         for (int i = 0; i < variants.size(); i++) {
@@ -226,10 +270,11 @@ public final class GrowthLoops<K> {
         }
         problem.growthSelfLoop(members.size() == 1 && variants.size() == 1);
         try {
-            var plan = problem.build().solve(LIMITS, budget);
-            return plan.status() == CycleStatus.SUCCESS && plan.witness().size() <= MAX_LAP ? plan.witness() : null;
+            var plan = problem.build().solve(LIMITS, budget.slice(allowance, MAX_NANOS));
+            if (plan.status() == CycleStatus.UNKNOWN_BUDGET) undecided.add(new Open<>(variants, members, goal));
+            else if (plan.status() == CycleStatus.SUCCESS && plan.witness().size() <= MAX_LAP) offer(lap(variants, plan.witness(), goal));
         } catch (CycleBudgetExhaustedException exhausted) {
-            return null;
+            undecided.add(new Open<>(variants, members, goal));
         }
     }
 

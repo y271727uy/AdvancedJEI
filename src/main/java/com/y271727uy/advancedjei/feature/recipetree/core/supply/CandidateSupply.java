@@ -1,6 +1,7 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.supply;
 
 import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.computatio.api.math.SafeMath;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.ToolUses;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeInput;
@@ -8,7 +9,6 @@ import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeSnapshot;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.RecipeTreeOutputChoices;
-import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.advancedjei.feature.recipetree.bookmark.RecipeTreeFavorites;
 import com.y271727uy.advancedjei.feature.recipetree.defaults.RecipeTreeDefaults;
@@ -253,7 +253,7 @@ public final class CandidateSupply {
                                         Map<String, Long> available, Set<String> active, int depth,
                                         Map<String, List<RecipeSnapshot>> cache, CandidateSearchBudget budget,
                                         Set<String> bookmarks) {
-        long crafts = TreeMath.ceilDiv(missing, recipeOutputSupplyAmount(recipe, key));
+        long crafts = SafeMath.ceilDiv(missing, Math.max(1, recipeOutputSupplyAmount(recipe, key)));
         Map<String, Long> branch = new LinkedHashMap<>(available);
         for (RecipeInput input : recipe.inputs()) {
             List<ItemStack> alternatives = input.alternatives();
@@ -264,7 +264,7 @@ public final class CandidateSupply {
                 ItemStack alt = alternatives.get(i);
                 altKeys[i] = IngredientKeys.ingredientKey(alt);
                 var wear = ToolUses.wear(recipe, alt);
-                long count = wear == null ? TreeMath.safeMultiply(alt.getCount(), crafts)
+                long count = wear == null ? SafeMath.saturatingMultiply(alt.getCount(), crafts)
                     : ToolUses.tools(wear, alt, alt.getCount(), PlannerAmount.of(crafts)).longValueSaturated();
                 altAmounts[i] = TreeStacks.mapAmount(alt, count);
             }
@@ -285,7 +285,7 @@ public final class CandidateSupply {
             if (!supplied) return false;
         }
         for (ItemStack output : recipe.outputsFor(key)) {
-            addAvailable(branch, output, TreeMath.safeMultiply(output.getCount(), crafts));
+            addAvailable(branch, output, SafeMath.saturatingMultiply(output.getCount(), crafts));
         }
         if (availableAmount(branch, key) < missing) return false;
         consumeAvailable(branch, key, missing);
@@ -319,14 +319,14 @@ public final class CandidateSupply {
             return;
         }
         String key = IngredientKeys.ingredientKey(stack);
-        setAvailable(available, key, TreeMath.safeAdd(
+        setAvailable(available, key, SafeMath.saturatingAdd(
             availableAmount(available, key),
             TreeStacks.mapAmount(stack, amount)
         ));
         if (FluidRecipeIntegration.fluidKey(stack).isEmpty()) {
             FluidRecipeIntegration.fluidRepresentation(stack).ifPresent(fluid -> {
                 String fluidKey = IngredientKeys.ingredientKey(fluid);
-                setAvailable(available, fluidKey, TreeMath.safeAdd(
+                setAvailable(available, fluidKey, SafeMath.saturatingAdd(
                     availableAmount(available, fluidKey),
                     TreeStacks.mapAmount(fluid, amount)
                 ));

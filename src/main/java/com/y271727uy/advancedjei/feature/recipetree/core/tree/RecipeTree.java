@@ -11,7 +11,6 @@ import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeRef;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeSnapshot;
 import com.y271727uy.advancedjei.feature.recipetree.core.supply.TreeInventory;
-import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.advancedjei.feature.ingredientdirectory.jei.DirectoryRecipePlugin;
 import mezz.jei.api.gui.IRecipeLayoutDrawable;

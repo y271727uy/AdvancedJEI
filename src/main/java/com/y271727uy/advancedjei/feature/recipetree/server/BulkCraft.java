@@ -3,8 +3,9 @@ package com.y271727uy.advancedjei.feature.recipetree.server;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.ToolWear;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.BulkPlanner;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.GrowthLoops;
-import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
 import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.computatio.api.math.SafeMath;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -228,7 +229,8 @@ final class BulkCraft {
     }
 
     private boolean findLoops() {
-        var known = new IdentityHashMap<>(planner.known());
+        // By instance, but in a fixed order. See GrowthLoops.
+        var known = new Reference2ObjectLinkedOpenHashMap<>(planner.known());
         if (rootLap != null) {
             int[] outside = rootLap.parts().get(0).outside();
             for (int i = 0; i < outside.length; i++) if (outside[i] >= 0) {
@@ -458,7 +460,7 @@ final class BulkCraft {
     private void store(Kind kind, long amount) {
         long size = kind.slot;
         long after = Math.addExact(kind.present, amount);
-        slots += TreeMath.ceilDiv(after, size) - TreeMath.ceilDiv(kind.present, size);
+        slots += SafeMath.ceilDiv(after, size) - SafeMath.ceilDiv(kind.present, size);
         kind.present = after;
         peak = Math.max(peak, slots);
     }

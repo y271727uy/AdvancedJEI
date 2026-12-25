@@ -1,12 +1,16 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.plan;
 
 import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.computatio.api.implicatio.Implicatio;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -15,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
  * Plans a whole order against one ledger. Demands are quantities, not single items, so the cost follows
@@ -69,6 +74,8 @@ public final class BulkPlanner<K> {
         final Input<K> source;
         final int[] options;
         List<Node> producers;
+        // The producers as the direct pass prefers them. It always judges by the initial stock.
+        List<Node> preferred;
         // Producer picked by the direct pass numbered chosenBy.
         Node chosen;
         int chosenBy;
@@ -103,6 +110,10 @@ public final class BulkPlanner<K> {
         final int output;
         final long code = mix(nodes.size() + 1);
         final List<Port> ports;
+        // Inputs with fewer alternatives last, as the tasks for them are stacked.
+        final int[] slots;
+        // Whether the initial stock rules this recipe out, once the direct pass has asked.
+        Boolean hopeless;
         boolean alive = true;
         boolean expanded;
         boolean rejected;
@@ -116,6 +127,8 @@ public final class BulkPlanner<K> {
             output = idOf(source.output());
             ports = new ArrayList<>(source.inputs().size());
             for (Input<K> input : source.inputs()) ports.add(new Port(input));
+            slots = IntStream.range(0, ports.size()).boxed()
+                .sorted(Comparator.comparingInt(slot -> -ports.get(slot).options.length)).mapToInt(Integer::intValue).toArray();
         }
     }
 
@@ -243,8 +256,8 @@ public final class BulkPlanner<K> {
 
     private final Book<K> book;
     private final int maxRecipes;
-    // Every answer of the book so far, by input instance.
-    private final Map<Input<K>, List<Recipe<K>>> known = new IdentityHashMap<>();
+    // Every answer of the book so far, by input instance and in the order asked. See GrowthLoops about the order.
+    private final Map<Input<K>, List<Recipe<K>>> known = new Reference2ObjectLinkedOpenHashMap<>();
     private boolean detached;
     private final Map<K, Integer> ids = new HashMap<>();
     private final List<K> materials = new ArrayList<>();
@@ -255,7 +268,7 @@ public final class BulkPlanner<K> {
     private final PlannerAmount[] initialStock;
     private final Deque<Choice> choices = new ArrayDeque<>();
     // Fingerprints of explored work and ledger. A collision could only skip a route, never corrupt a plan.
-    private final Set<Long> seen = new HashSet<>();
+    private final LongOpenHashSet seen = new LongOpenHashSet();
     private final Deque<Node> toScan = new ArrayDeque<>();
     private final List<Node> scanned = new ArrayList<>();
     private final Node root;
@@ -325,7 +338,7 @@ public final class BulkPlanner<K> {
     /** Continue until an answer or {@code System.nanoTime()} reaches {@code deadline}. */
     public Status advance(long deadline) { return advance(deadline, false); }
 
-    /** Every answer of the recipe book so far, by input instance. */
+    /** Every answer of the recipe book so far, by input instance and in the order asked. */
     public Map<Input<K>, List<Recipe<K>>> known() { return Collections.unmodifiableMap(known); }
 
     /**
@@ -447,11 +460,11 @@ public final class BulkPlanner<K> {
             order.add(visit.node);
         } else {
             Port port = visit.node.ports.get(visit.next++);
-            for (Node producer : rank(port, PlannerAmount.ONE, initialStock)) {
+            if (port.preferred == null) port.preferred = rank(port, PlannerAmount.ONE, initialStock);
+            for (Node producer : port.preferred) {
                 // Recipes still being visited are skipped, so the chosen routes cannot form a loop.
                 boolean known = producer.seenBy == pass;
-                if (producer.rejected || known && producer.open
-                    || affordable(producer, initialStock, PlannerAmount.ONE).isZero()) continue;
+                if (producer.rejected || known && producer.open || hopeless(producer)) continue;
                 port.chosen = producer;
                 port.chosenBy = pass;
                 if (!known) visit(producer);
@@ -459,6 +472,11 @@ public final class BulkPlanner<K> {
             }
             if (visited > Math.max(MAX_DIRECT, maxRecipes)) directActive = false;
         }
+    }
+
+    private boolean hopeless(Node node) {
+        if (node.hopeless == null) node.hopeless = affordable(node, initialStock, PlannerAmount.ONE).isZero();
+        return node.hopeless;
     }
 
     private void visit(Node node) {
@@ -528,18 +546,23 @@ public final class BulkPlanner<K> {
         if (node != null) toScan.add(node);
         Set<Node> unknown = Collections.newSetFromMap(new IdentityHashMap<>());
         unknown.addAll(toScan);
-        for (Node each : scanned) each.alive = unknown.contains(each);
+        var starts = new ArrayList<Object>(toScan);
         toScan.clear();
-        for (boolean changed = true; changed; ) {
-            changed = false;
-            // Producers were discovered after their consumers, so walk backwards.
-            for (int i = scanned.size() - 1; i >= 0; i--) {
-                Node each = scanned.get(i);
-                if (each.alive || !each.ports.stream().allMatch(this::reachable)) continue;
-                each.alive = true;
-                changed = true;
+        for (int id = 0; id < materials.size(); id++) if (stocked(initialStock, id).signum() > 0) starts.add(id);
+        // An input may name its producers itself, so they count as things to have, like the materials in stock.
+        var routes = Implicatio.<Object, Node>builder();
+        for (Node each : scanned) {
+            if (unknown.contains(each)) continue;
+            var inputs = new ArrayList<List<Object>>(each.ports.size());
+            for (Port port : each.ports) {
+                var options = new ArrayList<Object>(port.producers());
+                for (int option : port.options) options.add(option);
+                inputs.add(options);
             }
+            routes.edge(each, inputs, List.of(each));
         }
+        var reach = routes.build().reach(starts);
+        for (Node each : scanned) each.alive = reach.contains(each);
         if (!scanned.get(0).alive) status = Status.MISSING;
         for (Node each : scanned) if (!unknown.contains(each)) {
             each.expanded = true;
@@ -548,20 +571,11 @@ public final class BulkPlanner<K> {
         pruned = true;
     }
 
-    private boolean reachable(Port port) {
-        for (int option : port.options) if (stocked(initialStock, option).signum() > 0) return true;
-        for (Node producer : port.producers()) if (producer.alive) return true;
-        return false;
-    }
-
     private State open(State from, Node node, PlannerAmount times, Fire parent, PlannerAmount surplus) {
         Fire fire = new Fire(node, times, parent);
         Task tasks = new Task(fire, -1, null, surplus, 0, null, from.tasks);
         // Inputs with fewer alternatives first, so flexible ones cannot take what they need.
-        Integer[] order = new Integer[node.ports.size()];
-        for (int i = 0; i < order.length; i++) order[i] = i;
-        Arrays.sort(order, (a, b) -> Integer.compare(node.ports.get(b).options.length, node.ports.get(a).options.length));
-        for (int slot : order) {
+        for (int slot : node.slots) {
             Port port = node.ports.get(slot);
             tasks = new Task(fire, slot, port, multiply(times, port.source.amount()), 0, null, tasks);
         }
@@ -1056,6 +1070,7 @@ public final class BulkPlanner<K> {
     }
 
     private PlannerAmount stocked(Port port, PlannerAmount[] stock) {
+        if (port.options.length == 1) return stocked(stock, port.options[0]);
         PlannerAmount total = PlannerAmount.ZERO;
         for (int option : port.options) total = total.add(stocked(stock, option));
         return total;
@@ -1064,15 +1079,16 @@ public final class BulkPlanner<K> {
     private List<Node> rank(Port wanted, PlannerAmount need, PlannerAmount[] stock) {
         List<Node> producers = wanted.producers();
         if (producers.size() < 2) return producers;
-        Map<Node, Integer> missing = new IdentityHashMap<>();
-        for (Node node : producers) {
+        int[] missing = new int[producers.size()];
+        for (int i = 0; i < missing.length; i++) {
+            Node node = producers.get(i);
             PlannerAmount times = ceilDiv(need, node.source.yield());
-            int count = 0;
-            for (Port port : node.ports) if (divide(stocked(port, stock), port.source.amount()).compareTo(times) < 0) count++;
-            missing.put(node, count);
+            for (Port port : node.ports) if (divide(stocked(port, stock), port.source.amount()).compareTo(times) < 0) missing[i]++;
         }
-        List<Node> ranked = new ArrayList<>(producers);
-        ranked.sort((a, b) -> Integer.compare(missing.get(a), missing.get(b)));
+        List<Node> ranked = new ArrayList<>(missing.length);
+        for (int count = 0; ranked.size() < missing.length; count++) {
+            for (int i = 0; i < missing.length; i++) if (missing[i] == count) ranked.add(producers.get(i));
+        }
         return ranked;
     }
 

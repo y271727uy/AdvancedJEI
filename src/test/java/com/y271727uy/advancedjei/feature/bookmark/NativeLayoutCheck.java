@@ -1,5 +1,7 @@
 package com.y271727uy.advancedjei.feature.bookmark;
 
+import com.y271727uy.advancedjei.feature.recipetree.core.storage.AsyncFileWriter;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -126,6 +128,8 @@ public final class NativeLayoutCheck {
     }
 
     private static void checkRecovery(Path file) throws Exception {
+        // A layout saved by an earlier check would otherwise replace the file below.
+        AsyncFileWriter.flush();
         Files.writeString(file, """
             {"version":1,"ungrouped":["x","b","x"],"groups":[
               {"id":"g","members":["a","a","b"]},

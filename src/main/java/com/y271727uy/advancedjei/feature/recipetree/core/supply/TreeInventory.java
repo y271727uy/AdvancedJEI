@@ -1,11 +1,11 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.supply;
 
 import com.y271727uy.computatio.api.amount.PlannerAmount;
+import com.y271727uy.computatio.api.math.SafeMath;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.CostLedger;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.MutableCost;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
-import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeMath;
 import net.minecraft.world.item.ItemStack;
 import java.util.Collection;
 import java.util.HashSet;
@@ -135,7 +135,7 @@ public final class TreeInventory {
             }
         }
         for (String key : keys) {
-            total = TreeMath.safeAdd(total, amounts.getOrDefault(key, 0L));
+            total = SafeMath.saturatingAdd(total, amounts.getOrDefault(key, 0L));
         }
         return total;
     }
@@ -154,7 +154,7 @@ public final class TreeInventory {
         for (String key : keys) {
             MutableCost value = inventory.get(key);
             if (value != null) {
-                total = TreeMath.safeAdd(total, value.amount.longValueSaturated());
+                total = SafeMath.saturatingAdd(total, value.amount.longValueSaturated());
             }
         }
         return total;
