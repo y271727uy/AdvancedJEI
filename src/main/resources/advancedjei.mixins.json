@@ -1,0 +1,27 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.y271727uy.advancedjei.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "advancedjei.refmap.json",
+  "mixins": [
+    "crafting.FurnaceMenuAccessor",
+    "crafting.ResultSlotAccessor",
+    "crafting.SmithingTransformRecipeAccessor",
+    "crafting.SmithingTrimRecipeAccessor"
+  ],
+  "client": [
+    "jei.gui.config.JeiConfigGuiPluginMixin",
+    "jei.gui.overlay.bookmarks.BookmarkOverlayMixin",
+    "jei.library.transfer.BasicRecipeTransferHandlerAccessor",
+    "jei.gui.bookmarks.BookmarkListMixin",
+    "jei.gui.overlay.ingredients.IngredientListRendererMixin",
+    "jei.gui.overlay.ingredients.ChessSidebarMixin",
+    "jei.gui.overlay.ingredients.ChessGridMixin",
+    "jei.gui.input.JeiInputSceneMixin",
+    "jei.gui.recipes.lookups.IngredientLookupStateServiceMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

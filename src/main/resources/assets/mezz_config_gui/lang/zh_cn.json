@@ -1,0 +1,9 @@
+{
+  "mezz_config_gui.config.value.list.empty": "空",
+  "mezz_config_gui.quickMenu.fullConfig": "全部设置",
+  "mezz_config_gui.quickMenu.fullConfig.description": "保存更改并打开完整设置界面。",
+  "mezz_config_gui.quickMenu.edit": "自定义",
+  "mezz_config_gui.quickMenu.editing": "添加、移除菜单项或调整其顺序。",
+  "mezz_config_gui.quickMenu.done": "设置已保存，返回设置界面。",
+  "mezz_config_gui.quickMenu.empty": "暂无选项，点击“自定义”添加菜单项。"
+}
