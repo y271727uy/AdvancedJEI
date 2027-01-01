@@ -2,6 +2,7 @@ package com.y271727uy.advancedjei.feature.recipetree.ui;
 
 import com.y271727uy.advancedjei.feature.recipetree.bookmark.RecipeTreeFavorites;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Analysis;
+import com.y271727uy.advancedjei.feature.recipetree.core.supply.CandidateSupply;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTreeNode;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeAmounts;
@@ -32,6 +33,8 @@ final class RecipeTreeStatsPanel {
     private final List<List<Slot>> rows = new ArrayList<>();
     private RecipeTreeStats stats;
     private Analysis lastAnalysis;
+    private Entry inspected;
+    private CandidateSupply.BlockedExample blocked;
     private boolean settings, inventory;
     private int width, left, right, bottom, capacity, scroll;
     private int grab = -1;
@@ -333,6 +336,14 @@ final class RecipeTreeStatsPanel {
                         .copy().withStyle(stock.compareTo(required.amount()) >= 0
                             ? ChatFormatting.GREEN : ChatFormatting.RED));
                 }
+            }
+            if (slot.section() == Section.MISSING) {
+                if (inspected != entry) {
+                    inspected = entry;
+                    blocked = new CandidateSupply.BlockedExample();
+                }
+                blocked.advance(entry.stack()).ifPresent(item -> tip.add(label("blocked_example", item.getHoverName())
+                    .copy().withStyle(ChatFormatting.GRAY)));
             }
             tip.add(label("view_recipes"));
             if (slot.section() == Section.READY) tip.add(label("ready_hint"));

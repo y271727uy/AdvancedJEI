@@ -17,6 +17,45 @@ public final class CandidateContext {
         this.recipeCache = recipeCache;
     }
 
+    // A storage network may change unrelated items every tick. Only recheck keys that
+    // influenced this expansion, including absent keys read by the exact inventory ledger.
+    private static final class ObservedStock extends java.util.AbstractMap<String, Long> {
+        final Map<String, Long> snapshot;
+        final Set<String> reads = new java.util.HashSet<>();
+
+        ObservedStock(Map<String, Long> snapshot) {
+            this.snapshot = snapshot;
+        }
+
+        @Override public Long get(Object key) {
+            if (key instanceof String id) reads.add(id);
+            return snapshot.get(key);
+        }
+
+        @Override public boolean containsKey(Object key) {
+            if (key instanceof String id) reads.add(id);
+            return snapshot.containsKey(key);
+        }
+
+        @Override public Set<Entry<String, Long>> entrySet() {
+            return snapshot.entrySet();
+        }
+    }
+
+    public CandidateContext forExpansion() {
+        return new CandidateContext(new ObservedStock(available), recipeCache);
+    }
+
+    public boolean stockChanged() {
+        if (!(available instanceof ObservedStock observed)) return false;
+        var current = TreeInventory.playerInventoryAmounts();
+        if (current == observed.snapshot) return false;
+        for (String id : observed.reads) {
+            if (!java.util.Objects.equals(current.get(id), observed.snapshot.get(id))) return true;
+        }
+        return false;
+    }
+
     SupplySearch.FailureCache failureCache(Set<String> bookmarkedKeys) {
         if (bookmarkedKeys == null || bookmarkedKeys.isEmpty()) {
             return plainFailures;

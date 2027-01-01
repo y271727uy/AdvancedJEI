@@ -34,6 +34,7 @@ public final class NativeBookmarks {
     private NativeBookmarks() {}
 
     public static void clearRuntime() {
+        NativeChains.clearPending();
         owner = null;
         layout = null;
         raw = display = List.of();
@@ -160,7 +161,7 @@ public final class NativeBookmarks {
         refresh();
     }
 
-    private static void refresh() {
+    static void refresh() {
         rendered = -1;
         owner.getElements();
         owner.notifyListenersOfChange();
@@ -214,8 +215,8 @@ public final class NativeBookmarks {
 
     public static void attach(String id, BookmarkGroup group) {
         var recipe = NativeChains.recipe(elements.get(id));
-        if (recipe == null || !RecipeTreeSession.addRecipeToGroup(group, recipe)) NativeChains.message("unmatched");
-        else NativeChains.message("added");
+        if (recipe == null) NativeChains.message("unmatched");
+        else RecipeTreeSession.addRecipeToGroup(group, recipe, ok -> NativeChains.message(ok ? "added" : "unmatched"));
     }
 
     /** JEI's unmodified drag reports a projected index after removal, not a raw bookmark index. */

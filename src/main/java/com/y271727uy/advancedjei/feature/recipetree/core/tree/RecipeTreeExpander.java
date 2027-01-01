@@ -38,6 +38,8 @@ public final class RecipeTreeExpander {
     private final Map<String, RecipeTreeNode> recipes = new HashMap<>();
     private final CandidateSearchBudget candidateBudget = new CandidateSearchBudget();
     private CandidateContext candidateContext;
+    private CandidateSupply.RecipeScan scan;
+    private long deadline;
     private final ExpansionBudget budget = new ExpansionBudget(Config.TREE_MAX_DEPTH.get(), Config.TREE_MAX_NODES.get());
 
     // Prototypes live only during this expansion. Never share a node's progress,
@@ -49,8 +51,15 @@ public final class RecipeTreeExpander {
     private int contextDependent;
 
     private CandidateContext candidates() {
-        if (candidateContext == null) candidateContext = CandidateSupply.candidateContext();
+        if (candidateContext == null) {
+            candidateContext = CandidateSupply.candidateContext();
+            if (deadline != Long.MAX_VALUE) candidateContext = candidateContext.forExpansion();
+        }
         return candidateContext;
+    }
+
+    boolean stockChanged() {
+        return candidateContext != null && candidateContext.stockChanged();
     }
 
     public static void clearCaches() {
@@ -64,9 +73,49 @@ public final class RecipeTreeExpander {
         this.manual = manual;
     }
 
+    private final java.util.ArrayDeque<Frame> stack = new java.util.ArrayDeque<>();
+
+    private static final class Frame {
+        final RecipeTreeNode node;
+        final int depth, start, context;
+        int index;
+        SelectedInput selected;
+
+        Frame(RecipeTreeNode node, int depth, int start, int context) {
+            this.node = node;
+            this.depth = depth;
+            this.start = start;
+            this.context = context;
+        }
+    }
+
     ExpansionBudget expand(RecipeTreeNode root) {
-        if (root.recipe() != null && budget.allows(0, inputCount(root.recipe()))) {
-            expand(root, 0, "root");
+        begin(root);
+        advance(Long.MAX_VALUE);
+        return budget;
+    }
+
+    void begin(RecipeTreeNode root) {
+        if (root.recipe() != null && budget.allows(0, inputCount(root.recipe()))) enter(root, 0);
+    }
+
+    ExpansionBudget advance(long deadline) {
+        this.deadline = deadline;
+        try {
+            return resume(deadline);
+        } catch (CandidateSearchBudget.Waiting waiting) {
+            candidateBudget.retry();
+            return null;
+        }
+    }
+
+    private ExpansionBudget resume(long deadline) {
+        if (!candidateBudget.beginFrame(deadline)) return null;
+        while (!stack.isEmpty()) {
+            if (System.nanoTime() >= deadline) return null;
+            candidateBudget.checkpoint();
+            step(stack.peek());
+            if (scan != null || candidateBudget.waiting()) return null;
         }
         return budget;
     }
@@ -77,7 +126,8 @@ public final class RecipeTreeExpander {
         return count;
     }
 
-    private void expand(RecipeTreeNode node, int depth, String path) {
+    private void enter(RecipeTreeNode node, int depth) {
+        String path = node.path;
         RecipeSnapshot snapshot = node.recipe();
         if (snapshot == null || !snapshot.canExpand()) return;
 
@@ -96,51 +146,74 @@ public final class RecipeTreeExpander {
         ingredients.put(node.ingredientKey, node);
         recipes.put(recipeKey, node);
 
-        for (int inputIndex = 0; inputIndex < snapshot.inputs().size(); inputIndex++) {
-            RecipeInput input = snapshot.inputs().get(inputIndex);
-            if (input.alternatives().isEmpty()) {
-                continue;
+        stack.push(new Frame(node, depth, start, context));
+    }
+
+    // Suspend only before publishing a child. Ancestors and reservations stay live across frames.
+    private void step(Frame frame) {
+        var node = frame.node;
+        var snapshot = node.recipe();
+        int depth = frame.depth;
+        String path = node.path;
+        int inputIndex = frame.index;
+        if (inputIndex == snapshot.inputs().size()) {
+            stack.pop();
+            recipes.remove(snapshot.ref().key());
+            ingredients.remove(node.ingredientKey);
+            if (depth > 0 && frame.context == contextDependent && budget.used() > frame.start) {
+                prototypes.putIfAbsent(snapshot, new Prototype(node, budget.used() - frame.start));
             }
-            String choiceKey = path + "/" + snapshot.ref().key() + "/" + inputIndex;
+            return;
+        }
+        RecipeInput input = snapshot.inputs().get(inputIndex);
+        if (input.alternatives().isEmpty()) {
+            frame.index++;
+            return;
+        }
+        String choiceKey = path + "/" + snapshot.ref().key() + "/" + inputIndex;
+        if (frame.selected == null) {
+            SelectedInput choice = selectInput(input, choiceKey);
+            if (candidateBudget.waiting()) return;
+            candidateBudget.selected();
+            frame.selected = choice;
             if (input.alternatives().size() > 1 || inputSelections.containsKey(choiceKey)
                 || depth + 1 >= budget.maxDepth) contextDependent++;
-            SelectedInput selected = selectInput(input, choiceKey);
-            ItemStack selectedStack = selected.stack();
-            String key = IngredientKeys.ingredientKey(selectedStack);
-            RecipeTreeNode feedback = ingredients.get(key);
-            RecipeSnapshot childRecipe = feedback == null
-                ? preferredRecipe(selectedStack, key) : null;
-            if (childRecipe != null) feedback = recipes.get(childRecipe.ref().key());
-            if (feedback != null) childRecipe = null;
-            if (childRecipe != null && !budget.allows(depth + 1, inputCount(childRecipe))) {
-                childRecipe = null;
-                contextDependent++;
-            }
-            String childPath = choiceKey + "/" + key;
-            RecipeTreeNode child = new RecipeTreeNode(
-                selectedStack,
-                childRecipe,
-                input.alternatives(),
-                choiceKey,
-                childPath,
-                input.slotIndexes(),
-                selected.explicit()
-            );
-            node.children.add(child);
-            if (feedback != null) {
-                contextDependent++;
-                child.expanded = false;
-                if (!"".equals(resolutions.get(key)) && feedback.ingredientKey.equals(key)) {
-                    child.feedback = feedback;
-                }
-            } else if (childRecipe != null) {
-                expand(child, depth + 1, childPath);
-            }
         }
-        recipes.remove(recipeKey);
-        ingredients.remove(node.ingredientKey);
-        if (depth > 0 && context == contextDependent && budget.used() > start) {
-            prototypes.putIfAbsent(snapshot, new Prototype(node, budget.used() - start));
+        SelectedInput selected = frame.selected;
+        ItemStack selectedStack = selected.stack();
+        String key = IngredientKeys.ingredientKey(selectedStack);
+        RecipeTreeNode feedback = ingredients.get(key);
+        RecipeSnapshot childRecipe = feedback == null
+            ? preferredRecipe(selectedStack, key) : null;
+        if (scan != null || candidateBudget.waiting()) return;
+        candidateBudget.selected();
+        frame.index++;
+        frame.selected = null;
+        if (childRecipe != null) feedback = recipes.get(childRecipe.ref().key());
+        if (feedback != null) childRecipe = null;
+        if (childRecipe != null && !budget.allows(depth + 1, inputCount(childRecipe))) {
+            childRecipe = null;
+            contextDependent++;
+        }
+        String childPath = choiceKey + "/" + key;
+        RecipeTreeNode child = new RecipeTreeNode(
+            selectedStack,
+            childRecipe,
+            input.alternatives(),
+            choiceKey,
+            childPath,
+            input.slotIndexes(),
+            selected.explicit()
+        );
+        node.children.add(child);
+        if (feedback != null) {
+            contextDependent++;
+            child.expanded = false;
+            if (!"".equals(resolutions.get(key)) && feedback.ingredientKey.equals(key)) {
+                child.feedback = feedback;
+            }
+        } else if (childRecipe != null) {
+            enter(child, depth + 1);
         }
     }
 
@@ -201,6 +274,7 @@ public final class RecipeTreeExpander {
         if (alternatives.size() == 1) return new SelectedInput(TreeStacks.copyStack(alternatives.get(0)), false);
         Optional<ItemStack> supplied = CandidateSupply.findCandidateWithSupply(alternatives, !manual, candidates(),
             candidateBudget, true, ingredients.keySet());
+        if (candidateBudget.waiting()) return null;
         return supplied.or(() -> RecipeTreeFavorites.bookmarkedCandidate(alternatives))
             .map(stack -> new SelectedInput(stack, false))
             .orElseGet(() -> new SelectedInput(TreeStacks.copyStack(alternatives.get(0)), false));
@@ -270,11 +344,11 @@ public final class RecipeTreeExpander {
         return reversible;
     }
 
-    private static boolean hasReverseConversion(RecipeSnapshot forward, ItemStack source) {
+    private boolean hasReverseConversion(RecipeSnapshot forward, ItemStack source) {
         CycleMaterial product = forward.cycleOutputs().get(0).get(0);
         ItemStack productStack = forward.outputs().isEmpty() ? ItemStack.EMPTY : forward.outputs().get(0);
         boolean canPreFilter = !productStack.isEmpty() && FluidRecipeIntegration.fluidKey(productStack).isEmpty();
-        for (RecipeRef ref : RecipeLookup.candidates(source)) {
+        for (RecipeRef ref : candidateBudget.candidates(source)) {
             Object raw = ref.recipe();
             if (!(raw instanceof CraftingRecipe || raw instanceof StonecutterRecipe)) continue;
             if (canPreFilter && raw instanceof Recipe<?> mcRecipe && !mayConsumeOnly(mcRecipe, productStack, product.amount())) {
@@ -310,7 +384,7 @@ public final class RecipeTreeExpander {
     private RecipeSnapshot preferredRecipe(ItemStack target, String key) {
         String fixed = resolutions.get(key);
         if ((manual && fixed == null) || "".equals(fixed)) return null;
-        List<RecipeRef> choices = RecipeLookup.candidates(target);
+        List<RecipeRef> choices = candidateBudget.candidates(target);
         RecipeRef preferred = fixed != null
             ? choices.stream().filter(ref -> fixed.equals(ref.key())).findFirst().orElse(null)
             : RecipeTreeFavorites.bookmarkedRecipe(target, choices)
@@ -325,8 +399,14 @@ public final class RecipeTreeExpander {
         if (fixed != null || !Config.AUTO_EXPAND_CRAFTING.get()) return null;
 
         CandidateContext context = candidates();
-        List<RecipeSnapshot> recipes = context.recipeCache
-            .computeIfAbsent(key, ignored -> CandidateSupply.workbenchRecipes(target));
+        List<RecipeSnapshot> recipes = context.recipeCache.get(key);
+        if (recipes == null) {
+            if (scan == null) scan = new CandidateSupply.RecipeScan(key, choices);
+            recipes = scan.advance(deadline);
+            if (recipes == null) return null;
+            context.recipeCache.put(key, recipes);
+        }
+        scan = null;
         var available = context.available;
         long missing = Math.max(1, TreeStacks.requiredMapAmount(target) - CandidateSupply.availableAmount(available, key));
         if (target.getItem() instanceof net.minecraft.world.item.SmithingTemplateItem) {
@@ -345,18 +425,8 @@ public final class RecipeTreeExpander {
         contextDependent++;
         Set<String> ancestors = new HashSet<>(ingredients.keySet());
         ancestors.add(key);
-        for (boolean recursive : new boolean[]{false, true}) {
-            List<RecipeSnapshot> pass = recursive ? recipes
-                : context.stockCandidates(key, recipes, available, key);
-            for (RecipeSnapshot recipe : pass) {
-                if (returnsToPath(recipe)) continue;
-                if (!candidateBudget.visit()) return null;
-                if (CandidateSupply.supplyRecipe(recipe, key, missing, context, ancestors,
-                    recursive ? 0 : CandidateSupply.MAX_CANDIDATE_SEARCH_DEPTH,
-                    candidateBudget, Set.of())) return recipe;
-            }
-        }
-        return null;
+        return CandidateSupply.selectRecipe(target, key, missing, context, ancestors, candidateBudget,
+            this::returnsToPath).orElse(null);
     }
 
     private record SelectedInput(ItemStack stack, boolean explicit) {

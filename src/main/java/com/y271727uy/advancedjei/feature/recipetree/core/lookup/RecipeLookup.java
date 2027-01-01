@@ -17,7 +17,6 @@ import mezz.jei.api.gui.IRecipeLayoutDrawable;
 import mezz.jei.api.gui.ingredient.IRecipeSlotView;
 import mezz.jei.api.ingredients.ITypedIngredient;
 import mezz.jei.api.recipe.IFocus;
-import mezz.jei.api.recipe.IRecipeManager;
 import mezz.jei.api.recipe.RecipeIngredientRole;
 import mezz.jei.api.recipe.category.IRecipeCategory;
 import mezz.jei.api.runtime.IJeiRuntime;
@@ -119,26 +118,118 @@ public final class RecipeLookup {
         return created;
     }
 
-    public static List<RecipeRef> candidates(ItemStack target) {
-        var jei = DirectoryRecipePlugin.getJeiRuntime();
-        if (jei == null || target == null || target.isEmpty()) return List.of();
+    private record Preview(Query query, List<Runnable> listeners) {}
+    private static final Map<String, Preview> previews = new LinkedHashMap<>();
+
+    /** UI callers can show a placeholder until the complete list is available. */
+    public static List<RecipeRef> preview(ItemStack target, Runnable onReady) {
+        if (target == null || target.isEmpty()) return List.of();
         String id = IngredientKeys.ingredientKey(target);
         var known = CANDIDATE_CACHE.get(id);
         if (known != null) return known;
-        IFocus<?> focus = FluidRecipeIntegration.createOutputFocus(jei, target).orElse(null);
-        if (focus == null) focus = createOutputFocus(jei, target).orElse(null);
-        List<RecipeRef> found = focus == null ? List.of() : search(jei.getRecipeManager(), focus);
-        CANDIDATE_CACHE.put(id, found);
-        return found;
+        var pending = previews.computeIfAbsent(id,
+            ignored -> new Preview(new Query(TreeStacks.copyStack(target)), new ArrayList<>()));
+        if (onReady != null) pending.listeners.add(onReady);
+        return null;
     }
 
-    private static List<RecipeRef> search(IRecipeManager manager, IFocus<?> filter) {
-        var focus = List.of(filter);
-        var types = manager.createRecipeCategoryLookup().limitFocus(focus).get();
-        return types.filter(RecipeLookup::isSupportedCategory).flatMap(category ->
-            manager.createRecipeLookup(category.getRecipeType()).limitFocus(focus).get()
-                .map(recipe -> ref(category, recipe))
-        ).toList();
+    public static void advancePreviews() {
+        if (previews.isEmpty() || DirectoryRecipePlugin.getJeiRuntime() == null) return;
+        Map.Entry<String, Preview> entry = null;
+        for (var candidate : previews.entrySet()) {
+            if (!candidate.getValue().listeners.isEmpty()) {
+                entry = candidate;
+                break;
+            }
+            if (entry == null) entry = candidate;
+        }
+        var pending = entry.getValue();
+        var choices = pending.query.advance(System.nanoTime() + 400_000L);
+        if (choices == null) return;
+        if (!previews.remove(entry.getKey(), pending)) return;
+        CANDIDATE_CACHE.putIfAbsent(entry.getKey(), choices);
+        pending.listeners.forEach(Runnable::run);
+    }
+
+    public static List<RecipeRef> candidates(ItemStack target) {
+        return new Query(target).advance(Long.MAX_VALUE);
+    }
+
+    /** Consume the two JEI streams separately: flatMap can drain a whole category in hasNext().
+     * Only the client thread touches these iterators. A partial result is never cached. */
+    public static final class Query {
+        private final ItemStack target;
+        private String id;
+        private IJeiRuntime runtime;
+        private List<IFocus<?>> focus;
+        private java.util.stream.Stream<? extends IRecipeCategory<?>> categories;
+        private java.util.Iterator<? extends IRecipeCategory<?>> types;
+        private IRecipeCategory<?> category;
+        private java.util.stream.Stream<?> recipes;
+        private java.util.Iterator<?> values;
+        private final List<RecipeRef> found = new ArrayList<>();
+        private List<RecipeRef> result;
+
+        public Query(ItemStack target) {
+            this.target = target;
+        }
+
+        public List<RecipeRef> advance(long deadline) {
+            if (result != null) return result;
+            var jei = DirectoryRecipePlugin.getJeiRuntime();
+            if (jei == null || target == null || target.isEmpty()) return List.of();
+            if (id == null) id = IngredientKeys.ingredientKey(target);
+            var cached = CANDIDATE_CACHE.get(id);
+            if (cached != null) {
+                close();
+                return result = cached;
+            }
+            if (runtime != null && runtime != jei) {
+                close();
+                found.clear();
+            }
+            if (categories == null) {
+                runtime = jei;
+                IFocus<?> filter = FluidRecipeIntegration.createOutputFocus(jei, target).orElse(null);
+                if (filter == null) filter = createOutputFocus(jei, target).orElse(null);
+                if (filter == null) return result = List.of();
+                focus = List.of(filter);
+                categories = jei.getRecipeManager().createRecipeCategoryLookup().limitFocus(focus).get();
+                types = categories.iterator();
+            }
+            int batch = 0;
+            while (true) {
+                if (deadline != Long.MAX_VALUE && (batch++ & 15) == 0 && System.nanoTime() >= deadline) return null;
+                if (values != null) {
+                    if (values.hasNext()) found.add(ref(category, values.next()));
+                    else {
+                        recipes.close();
+                        recipes = null;
+                        values = null;
+                        batch = 0;
+                    }
+                } else if (types.hasNext()) {
+                    category = types.next();
+                    if (!isSupportedCategory(category)) continue;
+                    recipes = jei.getRecipeManager().createRecipeLookup(category.getRecipeType()).limitFocus(focus).get();
+                    values = recipes.iterator();
+                    batch = 0;
+                } else {
+                    close();
+                    result = List.copyOf(found);
+                    CANDIDATE_CACHE.put(id, result);
+                    return result;
+                }
+            }
+        }
+
+        private void close() {
+            if (recipes != null) recipes.close();
+            if (categories != null) categories.close();
+            categories = null;
+            recipes = null;
+            values = null;
+        }
     }
 
     public static Optional<IFocus<ItemStack>> createOutputFocus(IJeiRuntime jei, ItemStack item) {
@@ -167,6 +258,8 @@ public final class RecipeLookup {
     }
 
     public static void clearCaches() {
+        previews.values().forEach(pending -> pending.query.close());
+        previews.clear();
         CANDIDATE_CACHE.clear();
         SNAPSHOT_CACHE.clear();
         RECIPE_SNAPSHOT_CACHE.clear();

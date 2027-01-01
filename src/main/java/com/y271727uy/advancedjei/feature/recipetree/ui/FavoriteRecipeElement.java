@@ -43,7 +43,9 @@ final class FavoriteRecipeElement<T> implements IElement<T> {
     // Resolve only the visible page. Different recipes can share an output.
     private Optional<RecipeRef> recipe() {
         if (resolved == null) {
-            resolved = RecipeLookup.candidates(output).stream().filter(ref -> ref.key().equals(key)).findFirst();
+            var choices = RecipeLookup.preview(output, null);
+            if (choices == null) return Optional.empty();
+            resolved = choices.stream().filter(ref -> ref.key().equals(key)).findFirst();
         }
         return resolved;
     }
@@ -62,6 +64,11 @@ final class FavoriteRecipeElement<T> implements IElement<T> {
     @Override
     @SuppressWarnings({"unchecked", "rawtypes"})
     public void show(IRecipesGui gui, FocusUtil focus, List<RecipeIngredientRole> roles) {
+        var client = net.minecraft.client.Minecraft.getInstance();
+        var origin = client.screen;
+        if (RecipeLookup.preview(output, () -> {
+            if (client.screen == origin && FavoriteRecipes.elements().contains(this)) show(gui, focus, roles);
+        }) == null) return;
         recipe().ifPresent(ref -> gui.showRecipes((IRecipeCategory) ref.category(),
             List.of(ref.recipe()), List.<IFocus<?>>of()));
     }

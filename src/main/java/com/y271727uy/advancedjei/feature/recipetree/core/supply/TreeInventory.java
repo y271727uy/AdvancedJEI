@@ -8,6 +8,8 @@ import com.y271727uy.advancedjei.feature.recipetree.core.tree.MutableCost;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.y271727uy.advancedjei.feature.recipetree.server.AutoCraftRegistry;
 import net.minecraft.world.item.ItemStack;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -18,12 +20,12 @@ public final class TreeInventory {
     }
 
     private record Stock(Object menu, long tick, long tools, Map<String, MutableCost> items,
-                         Map<String, Long> totals, Revision revision) {}
+                         Map<String, Long> totals, Revision revision, List<ItemStack> toolsInStock) {}
 
     private static Stock stock = empty(0);
 
     private static Stock empty(long scan) {
-        return new Stock(null, Long.MIN_VALUE, 0, Map.of(), Map.of(), new Revision(scan, scan));
+        return new Stock(null, Long.MIN_VALUE, 0, Map.of(), Map.of(), new Revision(scan, scan), List.of());
     }
 
     // A tool can lose durability without changing its JEI key or stack count.
@@ -68,10 +70,13 @@ public final class TreeInventory {
     private static final class Scan {
         final Map<String, MutableCost> items = new LinkedHashMap<>();
         long tools;
+        final List<ItemStack> toolsInStock = new ArrayList<>();
 
         void include(ItemStack item) {
             CostLedger.addSupply(items, item, PlannerAmount.of(item.getCount()));
-            if (item.isDamageableItem() || item.hasCraftingRemainingItem()) tools += toolFingerprint(item);
+            boolean returned = item.hasCraftingRemainingItem();
+            if (item.isDamageableItem() || returned) tools += toolFingerprint(item);
+            if (returned) toolsInStock.add(item.copy());
         }
     }
 
@@ -102,7 +107,7 @@ public final class TreeInventory {
     }
 
     public static void refreshInventory() {
-        stock = new Stock(stock.menu, Long.MIN_VALUE, stock.tools, stock.items, stock.totals, stock.revision);
+        stock = new Stock(stock.menu, Long.MIN_VALUE, stock.tools, stock.items, stock.totals, stock.revision, stock.toolsInStock);
         CandidateSupply.invalidateContext();
     }
 
@@ -129,8 +134,50 @@ public final class TreeInventory {
             scan.items.forEach((key, cost) -> amounts.put(key, cost.amount.longValueSaturated()));
             totals = Map.copyOf(amounts);
         }
-        stock = new Stock(menu, tick, scan.tools, scan.items, totals, rev);
+        stock = new Stock(menu, tick, scan.tools, scan.items, totals, rev, scan.toolsInStock);
         return stock;
+    }
+
+    /** Copy the mutable ledger incrementally from one scan, even if a new tick replaces stock. */
+    public static final class Snapshot {
+        private final Stock source;
+        private final java.util.Iterator<Map.Entry<String, MutableCost>> entries;
+        private final Map<String, MutableCost> available = new LinkedHashMap<>();
+
+        public Snapshot() {
+            this(current());
+        }
+
+        private Snapshot(Stock source) {
+            this.source = source;
+            this.entries = source.items.entrySet().iterator();
+        }
+
+        public static Snapshot of(Collection<ItemStack> stacks) {
+            var scan = new Scan();
+            if (stacks != null) {
+                for (var item : stacks) {
+                    if (item != null && !item.isEmpty()) scan.include(item);
+                }
+            }
+            var amounts = new LinkedHashMap<String, Long>();
+            scan.items.forEach((key, cost) -> amounts.put(key, cost.amount.longValueSaturated()));
+            var rev = new Revision(1, 1);
+            return new Snapshot(new Stock(null, 0, scan.tools, scan.items, Map.copyOf(amounts), rev, scan.toolsInStock));
+        }
+
+        public boolean copyNext() {
+            if (!entries.hasNext()) return false;
+            var entry = entries.next();
+            var cost = entry.getValue();
+            available.put(entry.getKey(), new MutableCost(cost.stack, cost.alternatives, cost.amount));
+            return true;
+        }
+
+        public Revision revision() { return source.revision; }
+        public Map<String, MutableCost> available() { return available; }
+        public Map<String, Long> totals() { return source.totals; }
+        public List<ItemStack> tools() { return source.toolsInStock; }
     }
 
     public static Map<String, MutableCost> inventorySnapshot() {

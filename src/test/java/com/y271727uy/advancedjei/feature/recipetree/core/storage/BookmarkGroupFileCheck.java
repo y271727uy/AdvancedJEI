@@ -26,7 +26,17 @@ public final class BookmarkGroupFileCheck {
             check(List.copyOf(restored.entries.keySet()).equals(List.of(id, "second")), "order and stable IDs");
             check(restored.entries.get("second").equals(second), "unknown recipe preserved");
             check(restored.entries.get(id).get("batches").getAsInt() == 3, "legacy batches");
+            var pending = restored.missingGroups(java.util.Set.of());
+            check(pending.remove().equals("second"), "selected group first");
+            check(restored.missingGroups(java.util.Set.of("second")).size() == 1, "skip live group");
+            var staging = java.util.Map.of(id, "removed", "second", "old");
             restored.entries.remove(id);
+            restored.entries.put("new", second.deepCopy());
+            check(pending.remove().equals(id), "stable across edits");
+            var merged = restored.mergeGroups(staging, List.of("new", "edited"),
+                value -> value.equals("edited") ? "second" : value);
+            check(merged.equals(List.of("edited", "new")), "live edits override staged values in saved order");
+            restored.entries.remove("new");
             restored.save();
             check(BookmarkGroupFile.load(file).entries.size() == 1, "remove one group");
             Files.writeString(file, "{\"groups\":[{\"id\":\"a\"},{\"id\":\"a\"},{}]}");

@@ -1,7 +1,6 @@
 package com.y271727uy.advancedjei.feature.recipetree.core.storage;
 
 import com.y271727uy.computatio.api.amount.PlannerAmount;
-import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -23,8 +22,9 @@ public final class BookmarkGroupStorage {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private BookmarkGroupStorage() {}
 
-    public static BookmarkGroupFile load() {
-        return BookmarkGroupFile.load(Config.directory().resolve(Config.RECIPE_TREE_SESSION));
+    public static java.util.concurrent.CompletableFuture<BookmarkGroupFile> loadAsync() {
+        var path = Config.directory().resolve(Config.RECIPE_TREE_SESSION);
+        return java.util.concurrent.CompletableFuture.supplyAsync(() -> BookmarkGroupFile.load(path));
     }
 
     public static JsonObject snapshot(BookmarkGroup group) {
@@ -53,7 +53,7 @@ public final class BookmarkGroupStorage {
         return data;
     }
 
-    public static BookmarkGroup restore(JsonObject data) {
+    public static RecipeTree.LookupJob beginRestore(JsonObject data) {
         String output = string(data, "output");
         String recipe = string(data, "recipe");
         String registry = string(data, "registry");
@@ -69,27 +69,31 @@ public final class BookmarkGroupStorage {
             lookup = new ItemStack(BuiltInRegistries.ITEM.get(key));
         }
         if (lookup.isEmpty()) return null;
-        var candidates = RecipeLookup.candidates(lookup);
-        var ref = candidates.stream().filter(candidate -> recipe.equals(candidate.key())).findFirst()
-            .orElseGet(() -> candidates.stream().filter(candidate -> !registry.isEmpty()
-                && registry.equals(candidate.registryId())
-                && (category.isEmpty() || category.equals(candidate.category().getRecipeType().getUid().toString())))
-                .findFirst().orElse(null));
-        if (ref == null) return null;
-        int count = data.has("count") ? Math.max(1, data.get("count").getAsInt()) : 1;
-        var batches = data.has("batches") ? PlannerAmount.of(data.get("batches").getAsBigInteger()) : PlannerAmount.ONE;
-        var tree = RecipeTree.restore(
-            ref,
-            output,
-            count,
-            batches,
-            true,
-            flag(data, "manual", false),
-            choices(data, "recipes"),
-            choices(data, "inputs"),
-            flag(data, "explicitOutput", false)
-        ).orElse(null);
-        if (tree == null || !output.equals(tree.root().ingredientKey())) return null;
+        return new RecipeTree.LookupJob(lookup, candidates -> {
+            var ref = candidates.stream().filter(candidate -> recipe.equals(candidate.key())).findFirst()
+                .orElseGet(() -> candidates.stream().filter(candidate -> !registry.isEmpty()
+                    && registry.equals(candidate.registryId())
+                    && (category.isEmpty() || category.equals(candidate.category().getRecipeType().getUid().toString())))
+                    .findFirst().orElse(null));
+            if (ref == null) return null;
+            int count = data.has("count") ? Math.max(1, data.get("count").getAsInt()) : 1;
+            var batches = data.has("batches") ? PlannerAmount.of(data.get("batches").getAsBigInteger()) : PlannerAmount.ONE;
+            return RecipeTree.restore(
+                ref,
+                output,
+                count,
+                batches,
+                true,
+                flag(data, "manual", false),
+                choices(data, "recipes"),
+                choices(data, "inputs"),
+                flag(data, "explicitOutput", false)
+            ).orElse(null);
+        });
+    }
+
+    public static BookmarkGroup finishRestore(JsonObject data, RecipeTree tree) {
+        if (!string(data, "output").equals(tree.root().ingredientKey())) return null;
         var group = new BookmarkGroup(string(data, "id"), tree);
         group.rows = flag(data, "rows", true);
         group.collapsed = flag(data, "collapsed", false);

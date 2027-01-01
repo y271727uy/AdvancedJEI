@@ -37,20 +37,79 @@ public final class CraftNetwork {
     }
 
     public record Request(int id, int menu, PlannerAmount target, List<Node> nodes) {
-        public boolean fitsPacket() {
-            var buffer = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
-            try {
-                encode(buffer);
-                return buffer.readableBytes() <= 32000;
-            } finally {
-                buffer.release();
+        // A prepared request retains the normal message type and discriminator. Forge's encoder
+        // only copies the already checked payload. Received requests always use ordinary lists.
+        private static final class Encoded extends java.util.AbstractList<Node> {
+            final Request source;
+            final byte[] payload;
+
+            Encoded(Request source, byte[] payload) {
+                this.source = source;
+                this.payload = payload;
             }
+
+            @Override public Node get(int i) { return source.nodes.get(i); }
+            @Override public int size() { return source.nodes.size(); }
+        }
+
+        private void header(FriendlyByteBuf buf) {
+            buf.writeInt(id).writeInt(menu);
+            buf.writeByteArray(target.toBigInteger().toByteArray());
+            buf.writeVarInt(nodes.size());
         }
 
         void encode(FriendlyByteBuf buf) {
-            buf.writeInt(id).writeInt(menu);
-            buf.writeByteArray(target.toBigInteger().toByteArray());
-            buf.writeCollection(nodes, (b, node) -> node.encode(b));
+            if (nodes instanceof Encoded ready && ready.source.id == id && ready.source.menu == menu
+                    && ready.source.target.equals(target)) {
+                buf.writeBytes(ready.payload);
+                return;
+            }
+            header(buf);
+            for (var node : nodes) node.encode(buf);
+        }
+
+        public static final class Encoder {
+            private static final int LIMIT = 32000;
+            private final Request source;
+            private final byte[] bytes = new byte[LIMIT];
+            private int length, next;
+            private Request result;
+            private boolean done;
+
+            public Encoder(Request request) {
+                source = new Request(request.id, request.menu, request.target, List.copyOf(request.nodes));
+            }
+
+            // No reference-counted buffer survives a frame, including cancellation.
+            public boolean advance(long deadline) {
+                if (done) return true;
+                if (System.nanoTime() >= deadline) return false;
+                // Netty can reserve more UTF-8 space than it ultimately writes. Enforce the
+                // limit on actual bytes, including the header, rather than allocation capacity.
+                var buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+                try {
+                    if (length == 0) source.header(buf);
+                    int quota = 32;
+                    while (next < source.nodes.size() && quota-- > 0 && System.nanoTime() < deadline) {
+                        source.nodes.get(next++).encode(buf);
+                        if (length + buf.readableBytes() > LIMIT) break;
+                    }
+                    int count = buf.readableBytes();
+                    if (length + count <= LIMIT) {
+                        buf.readBytes(bytes, length, count);
+                        length += count;
+                        if (next < source.nodes.size()) return false;
+                        var encoded = new Encoded(source, java.util.Arrays.copyOf(bytes, length));
+                        result = new Request(source.id, source.menu, source.target, encoded);
+                    }
+                } finally {
+                    buf.release();
+                }
+                done = true;
+                return true;
+            }
+
+            public Request result() { return result; }
         }
 
         static Request decode(FriendlyByteBuf buf) {

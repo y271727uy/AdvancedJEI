@@ -7,6 +7,8 @@ import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.ingredientdirectory.jei.DirectoryRecipePlugin;
 import com.y271727uy.advancedjei.feature.recipetree.bookmark.RecipeTreeFavorites;
 import com.y271727uy.advancedjei.feature.recipetree.core.RecipeTreeSession;
+import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
+import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.advancedjei.feature.recipetree.defaults.RecipeTreeDefaults;
 import com.y271727uy.advancedjei.feature.recipetree.integration.FluidRecipeIntegration;
 
@@ -60,23 +62,22 @@ final class RecipeChainShortcut {
         return ingredient.getItemStack().or(() -> FluidRecipeIntegration.representativeContainer(ingredient));
     }
 
-    private static boolean fromItem(ItemStack output) {
-        var candidates = RecipeLookup.candidates(output);
-        var preferred = RecipeTreeFavorites.bookmarkedRecipe(output, candidates)
-            .orElseGet(() -> RecipeTreeDefaults.getPreferredRecipe(output, candidates));
-        if (preferred == null) {
-            var crafting = candidates.stream()
-                .filter(ref -> RecipeTypes.CRAFTING.equals(ref.category().getRecipeType()))
-                .filter(RecipeTreeDefaults::allowsAutomaticRecipe).toList();
-            if (crafting.size() == 1) preferred = crafting.get(0);
-            else if (candidates.size() == 1 && RecipeTreeDefaults.allowsAutomaticRecipe(candidates.get(0))) {
-                preferred = candidates.get(0);
+    private static boolean fromItem(ItemStack item) {
+        var output = TreeStacks.copyStack(item);
+        return RecipeTreeSession.startChain(new RecipeTree.LookupJob(output, candidates -> {
+            var preferred = RecipeTreeFavorites.bookmarkedRecipe(output, candidates)
+                .orElseGet(() -> RecipeTreeDefaults.getPreferredRecipe(output, candidates));
+            if (preferred == null) {
+                var crafting = candidates.stream()
+                    .filter(ref -> RecipeTypes.CRAFTING.equals(ref.category().getRecipeType()))
+                    .filter(RecipeTreeDefaults::allowsAutomaticRecipe).toList();
+                if (crafting.size() == 1) preferred = crafting.get(0);
+                else if (candidates.size() == 1 && RecipeTreeDefaults.allowsAutomaticRecipe(candidates.get(0))) {
+                    preferred = candidates.get(0);
+                }
             }
-        }
-        if (preferred != null && RecipeLookup.createLayout(preferred)
-            .map(layout -> RecipeTreeSession.startChain(layout, output)).orElse(false)) return true;
-        var player = Minecraft.getInstance().player;
-        if (player != null) player.displayClientMessage(Component.translatable("advancedjei.chain.choose_output", AdvancedKeys.CHAIN.getTranslatedKeyMessage()), true);
-        return true;
+            return preferred == null ? null : RecipeLookup.createLayout(preferred)
+                .flatMap(layout -> RecipeTree.open(layout, output, false)).orElse(null);
+        }), Component.translatable("advancedjei.chain.choose_output", AdvancedKeys.CHAIN.getTranslatedKeyMessage()));
     }
 }

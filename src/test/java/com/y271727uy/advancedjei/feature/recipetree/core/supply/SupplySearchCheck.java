@@ -21,6 +21,7 @@ public final class SupplySearchCheck {
     private record Recipe(String id, List<Input> inputs, List<Item> outputs) {}
 
     private static final class World implements SupplySearch.Adapter<Recipe, Item> {
+        SupplyGraph<Recipe, Item> graph;
         final Map<String, List<Recipe>> byOutput = new HashMap<>();
 
         void add(Recipe recipe) {
@@ -44,7 +45,8 @@ public final class SupplySearchCheck {
 
         @Override
         public List<Recipe> recipesFor(Item wanted, String key) {
-            return byOutput.getOrDefault(key, List.of());
+            var recipes = byOutput.getOrDefault(key, List.of());
+            return graph == null ? recipes : graph.candidates(key, recipes, false);
         }
 
         @Override
@@ -268,10 +270,22 @@ public final class SupplySearchCheck {
                 if (refBudget.exhausted()) continue;
 
                 CandidateSearchBudget optBudget = bigBudget();
+                if (!allowByproducts) {
+                    var limits = bigBudget();
+                    if (q % 3 == 0) limits.graphNodes = 2;
+                    if (q % 3 == 1) limits.graphOptions = 7;
+                    var sliced = new SupplyGraph<>(List.of(wanted), world, stock, bookmarks, limits, false, true);
+                    int frames = 0;
+                    while (!sliced.advance(Long.MAX_VALUE, 1 + q % 4)) {
+                        if (++frames > 32) throw new AssertionError("stalled discovery");
+                    }
+                    world.graph = sliced;
+                }
                 boolean optOk = SupplySearch.canSupply(
                     wanted, targetKey, req, ledger, ancestors,
                     startDepth, maxDepth, world, optBudget, bookmarks, cache
                 );
+                world.graph = null;
                 if (optBudget.exhausted()) continue;
 
                 if (refOk != optOk) {
@@ -402,14 +416,99 @@ public final class SupplySearchCheck {
         }
         long optNanos = System.nanoTime() - optStart;
 
-        System.out.printf("Stress (5000 stock x %d wide-tag queries, budget=4096):%n", queries.size());
-        System.out.printf("  Reference : %6.2f ms, solved=%d/%d, visits=%d%n",
-            refNanos / 1_000_000.0, refSolved, queries.size(), CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - refBudget.remaining);
-        System.out.printf("  Optimized : %6.2f ms, solved=%d/%d, visits=%d%n",
-            optNanos / 1_000_000.0, optSolved, queries.size(), CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - optBudget.remaining);
-        if (optSolved < queries.size()) {
-            throw new AssertionError("Optimized search should solve all " + queries.size() + " queries, got " + optSolved);
+        // Benchmark Hypergraph-pruned (shared SupplyGraph.Memory + Overlay Ledger + FailureCache)
+        long graphStart = System.nanoTime();
+        CandidateSearchBudget graphBudget = new CandidateSearchBudget();
+        SupplySearch.FailureCache graphCache = new SupplySearch.FailureCache();
+        var memory = new SupplyGraph.Memory<Recipe, Item>();
+        int graphSolved = 0;
+        for (List<Item> alts : queries) {
+            if (graphBudget.exhausted()) break;
+            var g = new SupplyGraph<>(alts, world, hugeStock, Set.of(), graphBudget, false, false, memory);
+            world.graph = g;
+            for (Item alt : alts) {
+                if (g.impossible(alt.key())) continue;
+                SupplySearch.Ledger ledger = new SupplySearch.Ledger(hugeStock);
+                if (SupplySearch.canSupply(alt, alt.key(), alt.amount(), ledger, Set.of(),
+                    0, CandidateSupply.MAX_CANDIDATE_SEARCH_DEPTH, world, graphBudget, Set.of(), graphCache)) {
+                    graphSolved++;
+                    break;
+                }
+                if (graphBudget.exhausted()) break;
+            }
+            world.graph = null;
         }
+        long graphNanos = System.nanoTime() - graphStart;
+
+        System.out.printf("Stress (5000 stock x %d wide-tag queries, budget=4096):%n", queries.size());
+        System.out.printf("  Reference  : %6.2f ms, solved=%d/%d, visits=%d%n",
+            refNanos / 1_000_000.0, refSolved, queries.size(), CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - refBudget.remaining);
+        System.out.printf("  Optimized  : %6.2f ms, solved=%d/%d, visits=%d%n",
+            optNanos / 1_000_000.0, optSolved, queries.size(), CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - optBudget.remaining);
+        System.out.printf("  Hypergraph : %6.2f ms, solved=%d/%d, visits=%d%n",
+            graphNanos / 1_000_000.0, graphSolved, queries.size(), CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - graphBudget.remaining);
+        if (optSolved < queries.size() || graphSolved < queries.size()) {
+            throw new AssertionError("Optimized/Hypergraph search should solve all " + queries.size()
+                + " queries, got opt=" + optSolved + " graph=" + graphSolved);
+        }
+
+        // Cold-start multi-recipe dead-end benchmark (1 item with 40 dead recipes + 1 valid recipe at end).
+        World multiWorld = new World();
+        Map<String, Long> smallStock = Map.of("base_ore", 64L);
+        for (int r = 0; r < 40; r++) {
+            String midA = "dead_mid_a_" + r;
+            String midB = "dead_mid_b_" + r;
+            multiWorld.add(new Recipe("dead_top_" + r,
+                List.of(new Input(List.of(new Item(midA, 1))), new Input(List.of(new Item(midB, 1)))),
+                List.of(new Item("target_item", 1))));
+            for (int k = 0; k < 3; k++) {
+                multiWorld.add(new Recipe("dead_a_" + r + "_" + k,
+                    List.of(new Input(List.of(new Item("base_ore", 1))), new Input(List.of(new Item("unobtainable_" + r, 1)))),
+                    List.of(new Item(midA, 1))));
+                multiWorld.add(new Recipe("dead_b_" + r + "_" + k,
+                    List.of(new Input(List.of(new Item("base_ore", 1)))),
+                    List.of(new Item(midB, 1))));
+            }
+        }
+        multiWorld.add(new Recipe("valid_top",
+            List.of(new Input(List.of(new Item("base_ore", 2)))),
+            List.of(new Item("target_item", 1))));
+        Item targetItem = new Item("target_item", 1);
+
+        int coldRuns = 500;
+        long plainColdNanos = 0, graphColdNanos = 0;
+        int plainColdVisits = 0, graphColdVisits = 0;
+        for (int r = 0; r < coldRuns; r++) {
+            CandidateSearchBudget b1 = new CandidateSearchBudget();
+            long t0 = System.nanoTime();
+            boolean ok1 = SupplySearch.canSupply(targetItem, "target_item", 1L, new SupplySearch.Ledger(smallStock),
+                Set.of(), 0, CandidateSupply.MAX_CANDIDATE_SEARCH_DEPTH, multiWorld, b1, Set.of(), new SupplySearch.FailureCache());
+            plainColdNanos += System.nanoTime() - t0;
+            plainColdVisits += CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - b1.remaining;
+            if (!ok1) throw new AssertionError("plain cold failed");
+
+            CandidateSearchBudget b2 = new CandidateSearchBudget();
+            long t1 = System.nanoTime();
+            var g = new SupplyGraph<>(List.of(targetItem), multiWorld, smallStock, Set.of(), b2, true);
+            multiWorld.graph = g;
+            boolean ok2 = false;
+            for (var rec : g.candidates("target_item", multiWorld.recipesFor(targetItem, "target_item"), true)) {
+                if (SupplySearch.supplyRecipe(rec, "target_item", 1L, new SupplySearch.Ledger(smallStock),
+                    Set.of(), 0, CandidateSupply.MAX_CANDIDATE_SEARCH_DEPTH, multiWorld, b2, Set.of(), new SupplySearch.FailureCache())) {
+                    ok2 = true;
+                    break;
+                }
+            }
+            multiWorld.graph = null;
+            graphColdNanos += System.nanoTime() - t1;
+            graphColdVisits += CandidateSupply.MAX_CANDIDATE_SEARCH_VISITS - b2.remaining;
+            if (!ok2) throw new AssertionError("graph cold failed");
+        }
+        System.out.printf("Cold multi-recipe (40 dead + 1 valid x %d runs):%n", coldRuns);
+        System.out.printf("  Without SupplyGraph: %6.2f ms, avg visits=%.1f%n",
+            plainColdNanos / 1_000_000.0, plainColdVisits / (double) coldRuns);
+        System.out.printf("  With SupplyGraph   : %6.2f ms, avg visits=%.1f%n",
+            graphColdNanos / 1_000_000.0, graphColdVisits / (double) coldRuns);
     }
 
     private static void runAdversarialChecks() {
@@ -445,7 +544,69 @@ public final class SupplySearchCheck {
         System.out.println("Adversarial checks OK");
     }
 
+    private static void checkGraph() {
+        var world = new World();
+        Item goal = new Item("goal", 1), mid = new Item("mid", 1), ore = new Item("ore", 1);
+        Item absent = new Item("absent", 1);
+        var slow = new Recipe("slow", List.of(new Input(List.of(mid))), List.of(goal));
+        var fast = new Recipe("fast", List.of(new Input(List.of(absent, ore))), List.of(goal));
+        var dead = new Recipe("dead", List.of(new Input(List.of(ore)), new Input(List.of(absent))), List.of(goal));
+        world.add(slow);
+        world.add(fast);
+        world.add(dead);
+        world.add(new Recipe("mid", List.of(new Input(List.of(ore))), List.of(mid)));
+        var stock = Map.of("ore", 1L);
+        var graph = new SupplyGraph<>(List.of(goal), world, stock, Set.of(), bigBudget(), true);
+        var all = world.recipesFor(goal, "goal");
+        if (!graph.candidates("goal", all, true).equals(List.of(fast, slow))
+            || !graph.candidates("goal", all, false).equals(List.of(slow, fast))
+            || !graph.blockedInputs("goal", dead).equals(List.of(1))) throw new AssertionError("routes");
+        var slicedBudget = bigBudget();
+        var sliced = new SupplyGraph<>(List.of(goal), world, stock, Set.of(), slicedBudget, true, true);
+        int before = slicedBudget.graphNodes;
+        if (sliced.advance(Long.MIN_VALUE, 4) || slicedBudget.graphNodes != before)
+            throw new AssertionError("expired deadline consumed work");
+        for (int i = 1; i <= 4; i++) {
+            boolean done = sliced.advance(Long.MAX_VALUE, 1);
+            if (done != (i == 4) || slicedBudget.graphNodes != before - i)
+                throw new AssertionError("frontier restarted or overran quota");
+        }
+        if (!sliced.advance(Long.MAX_VALUE, 1) || slicedBudget.graphNodes != before - 4
+            || !sliced.candidates("goal", all, true).equals(graph.candidates("goal", all, true))
+            || !sliced.blockedInputs("goal", dead).equals(List.of(1)))
+            throw new AssertionError("incremental result differs");
+        var partial = bigBudget();
+        partial.graphNodes = 1;
+        if (!new SupplyGraph<>(List.of(goal), world, stock, Set.of(), partial, true)
+            .candidates("goal", all, false).equals(all)) throw new AssertionError("unknown pruned");
+        world.graph = graph;
+        var ledger = new SupplySearch.Ledger(stock);
+        if (SupplySearch.canSupply(goal, "goal", 2, ledger, Set.of(), 0, 6, world, bigBudget(), Set.of(), null)
+            || !ledger.snapshot().equals(stock)) throw new AssertionError("amount or rollback");
+        world.graph = null;
+
+        // Shared memory reuse: unranked query must not poison a subsequent ranked query's step preference,
+        // while proven impossible nodes and blocked edges are reused with zero further exploration.
+        var sharedMem = new SupplyGraph.Memory<Recipe, Item>();
+        var memBudget = bigBudget();
+        var gUnranked = new SupplyGraph<>(List.of(goal, absent), world, stock, Set.of(), memBudget, false, false, sharedMem);
+        if (!gUnranked.impossible("absent") || gUnranked.impossible("goal")) throw new AssertionError("mem unranked");
+        int afterFirst = memBudget.graphNodes;
+        var gRepeat = new SupplyGraph<>(List.of(goal, absent), world, stock, Set.of(), memBudget, false, false, sharedMem);
+        if (memBudget.graphNodes != afterFirst || !gRepeat.impossible("absent")
+            || !gRepeat.candidates("goal", all, false).equals(List.of(slow, fast)))
+            throw new AssertionError("mem unranked cache hit");
+        var gRanked = new SupplyGraph<>(List.of(goal), world, stock, Set.of(), memBudget, true, false, sharedMem);
+        if (!gRanked.candidates("goal", all, true).equals(List.of(fast, slow)))
+            throw new AssertionError("mem ranked preference");
+        int afterRanked = memBudget.graphNodes;
+        var gRankedHit = new SupplyGraph<>(List.of(goal), world, stock, Set.of(), memBudget, true, false, sharedMem);
+        if (memBudget.graphNodes != afterRanked || !gRankedHit.candidates("goal", all, true).equals(List.of(fast, slow)))
+            throw new AssertionError("mem ranked cache hit");
+    }
+
     public static void main(String[] args) {
+        checkGraph();
         runAdversarialChecks();
         runFuzz(false, 3000, 12, 6);
         runFuzz(true, 3000, 12, 6);

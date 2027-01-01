@@ -50,9 +50,16 @@ public final class RecipeTreeScreen extends Screen {
     private static final int Y_SPACING = 44;
 
     private static final int ASYNC_LAYOUT_THRESHOLD = 128;
+    private static final long WAIT_NOTICE_NANOS = 200_000_000L;
     private final TreeTask<TreeShape.Result> layoutTask = new TreeTask<>();
     private final TreeTask<PlannerAmount> batchTask = new TreeTask<>();
     private RecipeTree activeTree;
+    private RecipeTreeNode layoutRoot;
+    private boolean awaitingEdit;
+    private boolean awaitingAnalysis;
+    private boolean centerAfterEdit;
+    private long waitNoticeSince;
+    private RecipeTree.Opening opening;
     private final RecipeTreeStatsPanel stats = new RecipeTreeStatsPanel();
     private final Screen parent;
     // In the order of the icons in recipe_tree_views.png.
@@ -64,8 +71,19 @@ public final class RecipeTreeScreen extends Screen {
     private Component viewMessage;
     private long viewMessageUntil;
 
+    public boolean openingTree() {
+        return opening != null;
+    }
+
+    private boolean showWaitNotice() {
+        long now = System.nanoTime();
+        if (waitNoticeSince == 0L) waitNoticeSince = now;
+        return now - waitNoticeSince >= WAIT_NOTICE_NANOS;
+    }
+
     private boolean arranging() {
-        return layoutTask.pending() || regionTask.pending();
+        return opening != null || awaitingEdit || (awaitingAnalysis && visibleNodes.isEmpty())
+            || layoutTask.pending() || regionTask.pending();
     }
     private final Set<RecipeTreeNode> separated = new HashSet<>();
     private final IdleFolds<RecipeTreeNode> idleFolds = new IdleFolds<>();
@@ -129,12 +147,23 @@ public final class RecipeTreeScreen extends Screen {
             return;
         }
         if (RecipeTreeSession.canResolve(layout) && RecipeTreeSession.resolve(layout)) {
+            RecipeTreeSession.advanceFrame();
             returnToTree();
             return;
         }
-        if (RecipeTreeSession.setGoal(layout)) {
-            openCurrent(Minecraft.getInstance().screen);
-        }
+        RecipeTree.open(layout).ifPresent(job -> {
+            job.foreground();
+            var completed = job.advance();
+            if (completed != null) {
+                RecipeTreeSession.setGoal(completed);
+                openCurrent(Minecraft.getInstance().screen);
+                return;
+            }
+            var client = Minecraft.getInstance();
+            var screen = new RecipeTreeScreen(client.screen);
+            screen.opening = job;
+            client.setScreen(screen);
+        });
     }
 
     public static void openCurrent(Screen parent) {
@@ -161,7 +190,7 @@ public final class RecipeTreeScreen extends Screen {
         RecipeTreeSession.cancelResolution();
         stats.resize(width, height);
         globalButtonArea = new ImmutableRect2i(6, height - 26, 20, 20);
-        rebuildLayout(true);
+        if (opening == null) rebuildLayout(true);
     }
 
     @Override
@@ -170,20 +199,20 @@ public final class RecipeTreeScreen extends Screen {
             onClose();
             return;
         }
-        RecipeTree tree = RecipeTreeSession.tree();
         if (arranging()) return;
+        RecipeTree tree = RecipeTreeSession.tree();
         if (tree != null && ++refreshTicks >= 10) {
             refreshTicks = 0;
 
-            if (tree.refreshLimits()) {
+            if (RecipeTreeSession.refreshLimits(tree)) {
                 inputChoice.close();
                 rebuildLayout(true);
                 return;
             }
             tree.refreshCycleAnalysis();
             if (tree.craftingMode()) {
-                Analysis analysis = tree.analyze();
-                if (analysis != displayedAnalysis) {
+                Analysis analysis = RecipeTreeSession.analysis(tree);
+                if (analysis != null && analysis != displayedAnalysis) {
                     // New stock can put a folded branch back to work.
                     if (view == View.REGION && updateIdleFolds(tree)) rebuildLayout(false);
                     else refreshStats(analysis);
@@ -197,7 +226,7 @@ public final class RecipeTreeScreen extends Screen {
         rebuildLayout(recenter, null);
     }
 
-    private void rebuildLayout(boolean recenter, RecipeTreeNode focus) {
+    private void clearLayoutState() {
         layoutTask.cancel();
         regionTask.cancel();
         batchTask.cancel();
@@ -206,18 +235,48 @@ public final class RecipeTreeScreen extends Screen {
         merge.clear();
         sharedAmounts.clear();
         visibleNodes.clear();
+    }
+
+    private void rebuildLayout(boolean recenter, RecipeTreeNode focus) {
         RecipeTree tree = RecipeTreeSession.tree();
+        boolean keepDisplayed = tree != null && tree == activeTree && tree.root() == layoutRoot
+            && !visibleNodes.isEmpty();
         if (activeTree != null && activeTree != tree) activeTree.cancelCycles(true);
         activeTree = tree;
+        awaitingAnalysis = false;
+        awaitingEdit = tree != null && RecipeTreeSession.refreshLimits(tree);
+        if (awaitingEdit) {
+            centerAfterEdit = recenter;
+            if (!keepDisplayed) clearLayoutState();
+            return;
+        }
         if (tree == null) {
+            clearLayoutState();
+            layoutRoot = null;
             inputChoice.close();
             offsetX = 0;
             offsetY = 0;
             return;
         }
 
-        tree.refreshLimits();
-        Analysis analysis = tree.analyze();
+        Analysis analysis = tree.latestAnalysis();
+        if (analysis == null && tree.advanceAnalysis(System.nanoTime() + 4_000_000L)) {
+            analysis = tree.latestAnalysis();
+        }
+        if (analysis == null) analysis = RecipeTreeSession.analysis(tree);
+        else if (!tree.analysisCurrent()) RecipeTreeSession.analysis(tree);
+        if (analysis == null) {
+            awaitingAnalysis = true;
+            centerAfterEdit = recenter;
+            if (!keepDisplayed) {
+                clearLayoutState();
+                layoutRoot = tree.root();
+            }
+            return;
+        }
+        final Analysis resolved = analysis;
+        clearLayoutState();
+        layoutRoot = tree.root();
         if (view == View.REGION) updateIdleFolds(tree);
         else idleFolds.clear();
         if (tree.nodeCount() >= ASYNC_LAYOUT_THRESHOLD) {
@@ -240,13 +299,13 @@ public final class RecipeTreeScreen extends Screen {
                                 visibleNodes.get(i).setPosition(point.x(), point.y());
                             }
                         }
-                        finishLayout(tree, analysis, recenter, focus);
+                        finishLayout(tree, resolved, recenter, focus);
                     });
                 return;
             }
         }
         layoutNow(tree);
-        finishLayout(tree, analysis, recenter, focus);
+        finishLayout(tree, resolved, recenter, focus);
     }
 
     private void layoutNow(RecipeTree tree) {
@@ -510,10 +569,55 @@ public final class RecipeTreeScreen extends Screen {
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         graphics.fill(0, 0, width, height, 0xDD000000);
-        if (arranging()) {
-            graphics.drawCenteredString(font, branchText("layout"), width / 2, height / 2, 0xFF92D6FF);
+        if (opening != null) {
+            if (opening.obsolete()) {
+                onClose();
+                return;
+            }
+            var completed = opening.advance();
+            if (completed == null) {
+                if (showWaitNotice()) {
+                    graphics.drawCenteredString(font, branchText("exploring"), width / 2, height / 2, 0xFF92D6FF);
+                }
+                return;
+            }
+            opening = null;
+            waitNoticeSince = 0L;
+            RecipeTreeSession.setGoal(completed);
+            rebuildLayout(true);
+        }
+        if (activeTree != RecipeTreeSession.tree()) {
+            inputChoice.close();
+            rebuildLayout(true);
+        }
+        if (activeTree != null && (awaitingEdit || activeTree.root() != layoutRoot
+                || RecipeTreeSession.rebuilding(activeTree))) {
+            if (!awaitingEdit || !RecipeTreeSession.rebuilding(activeTree)) {
+                inputChoice.close();
+                rebuildLayout(awaitingEdit && centerAfterEdit);
+            }
+            if (awaitingEdit) {
+                if (showWaitNotice()) {
+                    graphics.drawCenteredString(font, branchText("exploring"), width / 2, height / 2, 0xFF92D6FF);
+                    return;
+                }
+                if (visibleNodes.isEmpty()) return;
+            }
+        }
+        if (awaitingAnalysis) {
+            if (activeTree != null && RecipeTreeSession.analysis(activeTree) != null) {
+                rebuildLayout(centerAfterEdit);
+            } else if (visibleNodes.isEmpty()) {
+                return;
+            }
+        }
+        if (!awaitingEdit && arranging()) {
+            if (showWaitNotice()) {
+                graphics.drawCenteredString(font, branchText("layout"), width / 2, height / 2, 0xFF92D6FF);
+            }
             return;
         }
+        if (!awaitingEdit) waitNoticeSince = 0L;
         RecipeTree tree = RecipeTreeSession.tree();
         int treeMouseX = treeMouseX(mouseX);
         int treeMouseY = treeMouseY(mouseY);
@@ -1207,6 +1311,7 @@ public final class RecipeTreeScreen extends Screen {
     private InputConstants.Key heldBranchKey;
 
     private boolean treeShortcut(InputConstants.Key key) {
+        if (opening != null || awaitingEdit || (awaitingAnalysis && visibleNodes.isEmpty())) return true;
         if (key.equals(heldBranchKey)) return true;
         RecipeTree tree = RecipeTreeSession.tree();
         if (tree != null && !inputChoice.isOpen() && !arranging()) {
@@ -1253,7 +1358,8 @@ public final class RecipeTreeScreen extends Screen {
     @Override
     public void onClose() {
         RecipeTreeSession.cancelResolution();
-        RecipeTreeSession.restoreCraftingTree();
+        if (awaitingEdit) RecipeTreeSession.cancelEditor(activeTree);
+        if (opening == null) RecipeTreeSession.restoreCraftingTree();
         if (parent == null) super.onClose();
         else Minecraft.getInstance().setScreen(parent);
     }

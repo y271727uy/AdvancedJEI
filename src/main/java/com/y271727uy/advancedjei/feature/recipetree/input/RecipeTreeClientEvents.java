@@ -4,6 +4,9 @@ import com.y271727uy.advancedjei.input.AdvancedKeys;
 
 import com.y271727uy.advancedjei.feature.ingredientdirectory.jei.DirectoryRecipePlugin;
 import com.y271727uy.advancedjei.feature.recipetree.bookmark.RecipeTreeFavorites;
+import com.y271727uy.advancedjei.feature.recipetree.core.RecipeTreeSession;
+import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
+import com.y271727uy.advancedjei.feature.recipetree.ui.RecipeTreeScreen;
 import com.y271727uy.advancedjei.feature.recipetree.transfer.RecipeTreeTransfer;
 
 
@@ -51,6 +54,15 @@ public final class RecipeTreeClientEvents {
             && RecipeChainShortcut.handle(event.getScreen(), event.getMouseX(), event.getMouseY())) {
             event.setCanceled(true);
         }
+    }
+
+    @SubscribeEvent
+    public static void onRenderTick(TickEvent.RenderTickEvent event) {
+        if (event.phase != TickEvent.Phase.START) return;
+        // A foreground opening already spends this frame's exploration budget in render().
+        if (Minecraft.getInstance().screen instanceof RecipeTreeScreen screen && screen.openingTree()) return;
+        RecipeLookup.advancePreviews();
+        RecipeTreeSession.advanceFrame();
     }
 
     @SubscribeEvent

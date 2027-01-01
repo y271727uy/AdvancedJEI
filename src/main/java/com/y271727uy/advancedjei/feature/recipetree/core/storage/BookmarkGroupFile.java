@@ -8,6 +8,9 @@ import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -58,6 +61,24 @@ public final class BookmarkGroupFile {
         if (id.isBlank() || entries.containsKey(id)) id = UUID.randomUUID().toString();
         data.addProperty("id", id);
         entries.put(id, data);
+    }
+
+    /** Snapshot IDs, not an iterator over a map that can change between frames. */
+    public ArrayDeque<String> missingGroups(Set<String> known) {
+        var order = new ArrayDeque<String>();
+        for (String id : entries.keySet()) {
+            if (known.contains(id)) continue;
+            if (id.equals(selectedId)) order.addFirst(id);
+            else order.addLast(id);
+        }
+        return order;
+    }
+
+    /** Respect the current order, including edits that arrived while other groups were being restored. */
+    public <T> List<T> mergeGroups(Map<String, T> restored, List<T> live, java.util.function.Function<T, String> id) {
+        var combined = new java.util.HashMap<>(restored);
+        for (T group : live) combined.put(id.apply(group), group);
+        return entries.keySet().stream().map(combined::get).filter(java.util.Objects::nonNull).toList();
     }
 
     public void save() {

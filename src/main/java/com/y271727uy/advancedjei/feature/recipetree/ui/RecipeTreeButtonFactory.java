@@ -69,11 +69,12 @@ public final class RecipeTreeButtonFactory implements IRecipeButtonControllerFac
                 }
                 if (Screen.hasControlDown()) {
                     var group = RecipeTreeSession.selectedGroup();
-                    boolean added = RecipeTreeSession.addRecipeToSelectedGroup(layout);
-                    var player = net.minecraft.client.Minecraft.getInstance().player;
-                    if (player != null) player.displayClientMessage(Component.translatable(
-                        group == null ? "advancedjei.chain.no_group" : added
-                            ? "advancedjei.chain.added" : "advancedjei.chain.unmatched"), true);
+                    RecipeTreeSession.addRecipeToGroup(group, layout, added -> {
+                        var player = net.minecraft.client.Minecraft.getInstance().player;
+                        if (player != null) player.displayClientMessage(Component.translatable(
+                            group == null ? "advancedjei.chain.no_group" : added
+                                ? "advancedjei.chain.added" : "advancedjei.chain.unmatched"), true);
+                    });
                     return true;
                 }
             }

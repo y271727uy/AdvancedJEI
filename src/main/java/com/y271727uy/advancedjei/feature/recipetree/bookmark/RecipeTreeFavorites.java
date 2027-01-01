@@ -265,6 +265,9 @@ public final class RecipeTreeFavorites {
         int width = bookmarkColumns();
         int prefix = active.isEmpty() ? 0 : nativeBookmarkCount();
         if (layoutMatches(layout, active, width, prefix)) return;
+        for (var group : active) {
+            if (RecipeTreeSession.analysis(group.tree) == null) return;
+        }
         var snapshot = new Layout(active.stream().map(GroupLayout::new).toList(), width, prefix);
         var rows = new ArrayList<IElement<?>>();
         active.forEach(group -> appendTree(rows, group, jei, width, prefix + rows.size()));
@@ -322,7 +325,7 @@ public final class RecipeTreeFavorites {
             else flat.addAll(line);
         }
         if (!group.rows && group.linked && !group.collapsed) {
-            for (var input : tree.analyze().costs()) addMaterial(flat, group, runtime, input);
+            for (var input : tree.latestAnalysis().costs()) addMaterial(flat, group, runtime, input);
         }
         appendGroup(next, flat, columns, cursor);
     }
@@ -504,10 +507,7 @@ public final class RecipeTreeFavorites {
             }
             if (AdvancedKeys.REMOVE.pressed(input.getKey()) && !isRoot(group, step)) {
                 return action(() -> {
-                    if (!isRoot(group, step) && group.tree.removeGroupRecipe(key)) {
-                        group.collapsedRecipes.remove(key);
-                        RecipeTreeSession.groupChanged(group);
-                    }
+                    if (!isRoot(group, step)) RecipeTreeSession.removeRecipe(group, key);
                 });
             }
             if (!AdvancedKeys.CRAFT.pressed(input.getKey()) || !craftEnabled()) return Optional.empty();

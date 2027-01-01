@@ -177,7 +177,8 @@ public final class RecipeChainPanel {
     }
 
     private List<Section> sections(RecipeTree tree, boolean shift) {
-        var analysis = tree.analyze();
+        var analysis = RecipeTreeSession.analysis(tree);
+        if (analysis == null) return List.of();
         var steps = shift ? tree.craftingSteps() : List.<CraftStep>of();
         if (cachedSectionTree == tree
             && cachedSectionShift == shift

@@ -66,7 +66,10 @@ public final class RecipeTreeDefaults {
         }
     }
 
+    private static final Set<String> pendingToggles = new HashSet<>();
+
     public static synchronized void reload() {
+        pendingToggles.clear();
         AsyncFileWriter.flush();
         current = new RecipeTreeDefaults(readChoices(), readBuiltins());
         CandidateSupply.invalidateRecipes();
@@ -115,7 +118,9 @@ public final class RecipeTreeDefaults {
         for (var product : snapshot.outputs()) {
             String key = IngredientKeys.ingredientKey(product);
             if (!checked.add(key)) continue;
-            var winner = choose(key, RecipeLookup.candidates(product));
+            var candidates = RecipeLookup.preview(product, null);
+            if (candidates == null) return Status.EMPTY;
+            var winner = choose(key, candidates);
             if (winner != null && id.equals(winner.key())) won = true;
             else lost = true;
             if (won && lost) break;
@@ -127,9 +132,18 @@ public final class RecipeTreeDefaults {
 
     public static synchronized void toggle(RecipeSnapshot recipe) {
         if (recipe == null || recipe.outputs().isEmpty()) return;
+        String id = recipe.ref().key();
+        if (pendingToggles.contains(id)) return;
+        // The toggle must decide against a full candidate list, never the temporary display state.
+        for (var output : recipe.outputs()) {
+            long generation = CandidateSupply.recipeGeneration();
+            if (RecipeLookup.preview(output, () -> resumeToggle(recipe, generation)) == null) {
+                pendingToggles.add(id);
+                return;
+            }
+        }
         var before = active();
         var next = before.choices.copy();
-        String id = recipe.ref().key();
         boolean clear = before.evaluate(recipe) == Status.FULL;
         recipe.outputs().forEach(product -> {
             String key = IngredientKeys.ingredientKey(product);
@@ -147,6 +161,12 @@ public final class RecipeTreeDefaults {
             System.getLogger(AdvancedJEI.MODID).log(System.Logger.Level.WARNING, "Cannot save recipe defaults", ex);
         }
         RecipeTreeSession.refreshDefaults();
+    }
+
+    private static synchronized void resumeToggle(RecipeSnapshot recipe, long generation) {
+        if (!pendingToggles.remove(recipe.ref().key())) return;
+        if (generation != CandidateSupply.recipeGeneration()) return;
+        toggle(recipe);
     }
 
     public static boolean allowsAutomaticRecipe(RecipeRef recipe) {

@@ -11,6 +11,9 @@ import com.y271727uy.advancedjei.feature.recipetree.core.lookup.RecipeLookup;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeRef;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeSnapshot;
 import com.y271727uy.advancedjei.feature.recipetree.core.supply.TreeInventory;
+import com.y271727uy.advancedjei.feature.recipetree.core.supply.CandidateSupply;
+import com.y271727uy.advancedjei.feature.bookmark.NativeBookmarks;
+import com.y271727uy.advancedjei.feature.recipetree.core.FrameQueue;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.TreeStacks;
 import com.y271727uy.advancedjei.feature.ingredientdirectory.jei.DirectoryRecipePlugin;
 import com.y271727uy.advancedjei.feature.recipetree.integration.FluidRecipeIntegration;
@@ -38,8 +41,8 @@ public final class RecipeTree {
     private boolean craftingMode;
     private Analysis cachedAnalysis;
     private List<CraftStep> cachedCraftingSteps;
-    // Of the calculation in progress.
-    private ToolUses toolUses;
+    private AnalysisJob analysisJob;
+    private BranchAction requestedBranches;
     private record Plan(Map<String, MutableCost> costs, List<Cost> leftovers) {}
     private Plan plan;
     private TreeInventory.Revision analyzedStock;
@@ -63,6 +66,15 @@ public final class RecipeTree {
         if (buildNow) {
             rebuild();
         }
+    }
+
+    RecipeTree(RecipeSnapshot rootRecipe, RecipeTreeNode root) {
+        this.rootRecipe = rootRecipe;
+        this.rootStack = TreeStacks.copyStack(root.stack);
+        this.manual = true;
+        this.root = root;
+        this.progressPass = new RecipeTreeNode.ProgressPass();
+        indexChainNodes(root);
     }
 
     public boolean manual() {
@@ -105,7 +117,7 @@ public final class RecipeTree {
 
     public void refreshCycleAnalysis() {
         if (root == null || DirectoryRecipePlugin.getJeiRuntime() == null) return;
-        if (cycleGraph == null || cycleGraph.isEmpty()) return;
+        if (cycleGraph == null || cycleGraph.isEmpty() || cachedAnalysis == null) return;
         Map<String, Long> inventory = TreeInventory.playerInventoryAmounts();
         if (cycleGraph.stockMatches(inventory, cycleStock)) return;
         Map<String, Long> stock = cycleGraph.relevantStock(inventory);
@@ -113,7 +125,6 @@ public final class RecipeTree {
         cycleStock = stock;
         long generation = cycleGeneration;
         try {
-            analyze();
             cycleJob = cycleGraph.prepare(stock).solveAsync(net.minecraft.Util.backgroundExecutor());
             cycleAnalysisPending = true;
             var minecraft = net.minecraft.client.Minecraft.getInstance();
@@ -171,13 +182,13 @@ public final class RecipeTree {
         invalidateAnalysis();
     }
 
-    public boolean addGroupRecipe(IRecipeLayoutDrawable<?> layout) {
-        return addGroupRecipe(layout, true);
+    public Opening attachment(RecipeSnapshot recipe) {
+        var job = producerEdit(recipe, true);
+        return job == null ? consumerEdit(recipe) : job;
     }
 
-    public boolean addGroupRecipe(IRecipeLayoutDrawable<?> layout, boolean replaceExisting) {
-        var producer = RecipeLookup.snapshot(layout).orElse(null);
-        if (producer == null || !producer.canExpand() || producer.ref().key().equals(rootRecipe.ref().key())) return false;
+    public Opening producerEdit(RecipeSnapshot producer, boolean replaceExisting) {
+        if (producer == null || !producer.canExpand() || producer.ref().key().equals(rootRecipe.ref().key())) return null;
         for (boolean alternatives : new boolean[]{false, true}) {
             for (RecipeTreeNode node : chainNodes.values()) {
                 if (node == root || node.feedback != null || (alternatives && node.explicitChoice())
@@ -185,34 +196,26 @@ public final class RecipeTree {
                 for (ItemStack candidate : alternatives ? node.alternatives : List.of(node.stack)) {
                     String key = IngredientKeys.ingredientKey(candidate);
                     if (!producer.produces(key) || key.equals(root.ingredientKey)) continue;
-                    if (node.recipe != null && node.recipe.ref().key().equals(producer.ref().key())) return false;
-                    if (RecipeLookup.candidates(candidate).stream().noneMatch(ref -> ref.key().equals(producer.ref().key()))) continue;
-                    var oldInputs = new HashMap<>(inputSelections);
-                    String oldRecipe = resolutions.put(key, producer.ref().key());
-                    if (alternatives) inputSelections.put(node.choiceKey, key);
-                    rebuild();
-                    if (chainNodes.values().stream().anyMatch(n -> n.ingredientKey.equals(key) && n.recipe != null
-                            && n.recipe.ref().key().equals(producer.ref().key()))) return true;
-                    if (oldRecipe == null) resolutions.remove(key);
-                    else resolutions.put(key, oldRecipe);
-                    inputSelections.clear();
-                    inputSelections.putAll(oldInputs);
-                    rebuild();
-                    return false;
+                    if (node.recipe != null && node.recipe.ref().key().equals(producer.ref().key())) return null;
+                    // The pinned branch performs the incremental JEI lookup. Validate the actual
+                    // producer on the finished draft before allowing the edit to commit.
+                    var job = edit();
+                    job.tree.resolutions.put(key, producer.ref().key());
+                    if (alternatives) job.tree.inputSelections.put(node.choiceKey, key);
+                    job.validate = result -> result.chainNodes.values().stream().anyMatch(n ->
+                        n.ingredientKey.equals(key) && n.recipe != null && n.recipe.ref().key().equals(producer.ref().key()));
+                    return job;
                 }
             }
         }
-        return false;
+        return null;
     }
 
-    public Optional<RecipeTree> withConsumer(IRecipeLayoutDrawable<?> layout) {
-        if (!manual) return Optional.empty();
-        var consumer = RecipeLookup.snapshot(layout).orElse(null);
-        if (consumer == null || consumer.outputs().isEmpty() || consumer.produces(root.ingredientKey)
-                || chainNodes.values().stream().anyMatch(n -> n.recipe != null
-                    && n.recipe.ref().key().equals(consumer.ref().key()))) return Optional.empty();
+    private Opening consumerEdit(RecipeSnapshot consumer) {
+        if (!manual || consumer == null || consumer.outputs().isEmpty() || consumer.produces(root.ingredientKey)
+                || containsRecipe(consumer.ref().key())) return null;
         if (consumer.inputs().stream().flatMap(input -> input.alternatives().stream())
-                .noneMatch(stack -> IngredientKeys.ingredientKey(stack).equals(root.ingredientKey))) return Optional.empty();
+                .noneMatch(stack -> IngredientKeys.ingredientKey(stack).equals(root.ingredientKey))) return null;
         RecipeTree combined = new RecipeTree(consumer, consumer.outputs().get(0), true, false);
         combined.batches = batches;
         combined.craftingMode = craftingMode;
@@ -236,20 +239,25 @@ public final class RecipeTree {
                 if (path.startsWith("root/")) combined.inputSelections.put(prefix + path.substring(5), key);
             });
         }
-        combined.rebuild();
+        var job = new Opening(combined);
+        job.validate = this::preservesBranches;
+        return job;
+    }
+
+    private boolean preservesBranches(RecipeTree combined) {
         for (RecipeTreeNode input : combined.root.children) {
             if (!input.ingredientKey.equals(root.ingredientKey)) continue;
             for (RecipeTreeNode old : chainNodes.values()) {
                 RecipeTreeNode moved = combined.chainNodes.get(input.path + old.path.substring(4));
                 if (moved == null || (old.recipe != null && (moved.recipe == null
-                        || !old.recipe.ref().key().equals(moved.recipe.ref().key())))) return Optional.empty();
+                        || !old.recipe.ref().key().equals(moved.recipe.ref().key())))) return false;
             }
-            return Optional.of(combined);
+            return true;
         }
-        return Optional.empty();
+        return false;
     }
 
-    public void inheritPinnedInputs(RecipeTree previous) {
+    private void inheritPinnedInputs(RecipeTree previous) {
         if (!manual || !rootRecipe.ref().key().equals(previous.rootRecipe.ref().key())) return;
         if (previous.rootOutputExplicit) {
             rootRecipe.outputs().stream().filter(output -> IngredientKeys.ingredientKey(output).equals(previous.root.ingredientKey))
@@ -259,34 +267,57 @@ public final class RecipeTree {
                 });
         }
         inputSelections.putAll(previous.inputSelections);
-        rebuild();
     }
 
     public boolean containsRecipe(String recipeKey) {
         return chainNodes.values().stream().anyMatch(n -> n.recipe != null && n.recipe.ref().key().equals(recipeKey));
     }
 
-    public boolean removeGroupRecipe(String recipeKey) {
-        if (rootRecipe.ref().key().equals(recipeKey)) return false;
+    public Opening edit() {
+        var copy = new RecipeTree(rootRecipe, rootStack, manual, false);
+        copy.resolutions.putAll(resolutions);
+        copy.inputSelections.putAll(inputSelections);
+        copy.rootOutputExplicit = rootOutputExplicit;
+        return new Opening(copy);
+    }
+
+    // Keep the live tree identity, folds, batch count and crafting mode. The draft stays private until complete.
+    public boolean adopt(RecipeTree result) {
+        if (result.rootRecipe != rootRecipe || result == this) return false;
+        clearCycleAnalysis();
+        invalidateAnalysis();
+        rootStack = result.rootStack;
+        rootOutputExplicit = result.rootOutputExplicit;
+        resolutions.clear();
+        resolutions.putAll(result.resolutions);
+        inputSelections.clear();
+        inputSelections.putAll(result.inputSelections);
+        root = result.root;
+        restoreFolds(root);
+        expansion = result.expansion;
+        progressPass = result.progressPass;
+        chainNodes.clear();
+        chainNodes.putAll(result.chainNodes);
+        return true;
+    }
+
+    public Opening removeRecipe(String recipeKey) {
+        if (rootRecipe.ref().key().equals(recipeKey)) return null;
+        var job = edit();
         boolean removed = false;
         for (RecipeTreeNode node : chainNodes.values()) {
             if (node.recipe != null && node.recipe.ref().key().equals(recipeKey)) {
-                resolutions.put(node.ingredientKey, "");
+                job.tree.resolutions.put(node.ingredientKey, "");
                 removed = true;
             }
         }
-        if (removed) rebuild();
-        return removed;
+        return removed ? job : null;
     }
 
-    public void resolve(String ingredientKey, RecipeRef recipe) {
-        resolutions.put(ingredientKey, recipe.key());
-        rebuild();
-    }
-
-    public void clearResolution(String ingredientKey) {
-        resolutions.put(ingredientKey, "");
-        rebuild();
+    public Opening resolution(String ingredientKey, String recipeKey) {
+        var job = edit();
+        job.tree.resolutions.put(ingredientKey, recipeKey);
+        return job;
     }
 
     public Map<String, String> recipeChoices() {
@@ -304,33 +335,29 @@ public final class RecipeTree {
         if (!recipes.isEmpty() || !inputs.isEmpty() || explicitOutput) rebuild();
     }
 
-    public void selectInput(RecipeTreeNode target, ItemStack item) {
-        if (target == null || target.choiceKey.isEmpty() || item == null || item.isEmpty()) return;
-        String id = IngredientKeys.ingredientKey(item);
-        if (!target.alternatives.stream().map(IngredientKeys::ingredientKey).anyMatch(id::equals)) return;
+    public Opening inputEdit(RecipeTreeNode target, ItemStack item) {
+        if (target == null || target.choiceKey.isEmpty()) return null;
+        var job = edit();
         if (ROOT_OUTPUT_CHOICE.equals(target.choiceKey)) {
-            rootStack = TreeStacks.copyStack(item);
-            rootOutputExplicit = true;
+            var output = item == null ? rootRecipe.outputs().get(0) : item;
+            job.tree.rootStack = TreeStacks.copyStack(output);
+            job.tree.rootOutputExplicit = item != null;
+        } else if (item == null) {
+            job.tree.inputSelections.remove(target.choiceKey);
         } else {
-            inputSelections.put(target.choiceKey, id);
+            job.tree.inputSelections.put(target.choiceKey, IngredientKeys.ingredientKey(item));
         }
-        rebuild();
-    }
-
-    public void clearInputSelection(RecipeTreeNode target) {
-        if (target == null || target.choiceKey.isEmpty()) return;
-        if (ROOT_OUTPUT_CHOICE.equals(target.choiceKey)) {
-            rootStack = rootRecipe.outputs().stream().findFirst().map(TreeStacks::copyStack).orElse(ItemStack.EMPTY);
-            rootOutputExplicit = false;
-        } else {
-            inputSelections.remove(target.choiceKey);
-        }
-        rebuild();
+        return job;
     }
 
     public void rebuild() {
         clearCycleAnalysis();
         invalidateAnalysis();
+        resetRoot();
+        finishExpansion(new RecipeTreeExpander(resolutions, inputSelections, manual).expand(root));
+    }
+
+    private void resetRoot() {
         root = new RecipeTreeNode(
             rootStack,
             rootRecipe,
@@ -340,7 +367,10 @@ public final class RecipeTree {
             List.of(),
             rootOutputExplicit
         );
-        expansion = new RecipeTreeExpander(resolutions, inputSelections, manual).expand(root);
+    }
+
+    private void finishExpansion(ExpansionBudget result) {
+        expansion = result;
         // Preserve the user's folds only for branches still at the same input path.
         if (!chainNodes.isEmpty()) restoreFolds(root);
         chainNodes.clear();
@@ -368,22 +398,8 @@ public final class RecipeTree {
             return;
         }
         if (action == BranchAction.FOLD_COMPLETE) chainNodes.values().forEach(node -> node.showIdle = false);
-        analyze();
-        // Preview trees must not be added to bookmarks just to inspect stock.
-        if (craftingMode) {
-            changeBranches(root, action);
-            return;
-        }
-        try {
-            progressPass.begin(true);
-            toolUses = new ToolUses();
-            calculateProgress(root, batches.multiply(rootStack.getCount()), TreeInventory.inventorySnapshot(),
-                new LinkedHashMap<>());
-            changeBranches(root, action);
-        } finally {
-            progressPass.begin(false);
-            checkedTools = false;
-        }
+        requestedBranches = action;
+        analysisJob = null;
     }
 
     private static boolean changeBranches(RecipeTreeNode node, BranchAction action) {
@@ -425,61 +441,242 @@ public final class RecipeTree {
         }
     }
 
-    // Planned quantities and surplus depend on the selected tree and batches,
-    // never on the inventory used by calculateProgress.
-    private Plan buildPlan(PlannerAmount rootUnits) {
-        resetAmounts(root);
-        Map<String, MutableCost> totals = new LinkedHashMap<>();
-        Map<String, MutableCost> remainders = new LinkedHashMap<>();
-        toolUses = new ToolUses();
-        calculatePlan(root, rootUnits, totals, remainders);
-        List<Cost> leftovers = new ArrayList<>(remainders.size());
-        for (MutableCost cost : remainders.values()) {
-            if (cost.amount.signum() > 0) {
-                leftovers.add(new Cost(cost.stack, cost.alternatives, cost.amount, 0, PlannerAmount.ZERO));
+    private record Visit(PlannerAmount remaining, Progress state) {}
+
+    private static final class Planned {
+        PlannerAmount amount = PlannerAmount.ZERO;
+        PlannerAmount crafts = PlannerAmount.ZERO;
+        PlannerAmount cost = PlannerAmount.ZERO;
+    }
+
+    /** A continuation for depth-first ledger operations. Siblings must see all of the preceding
+     * subtree's surplus and tool usage. Keep plan and progress private until the entire pass finishes. */
+    private final class AnalysisJob {
+        final PlannerAmount units = batches.multiply(rootStack.getCount());
+        final boolean inventory = craftingMode || requestedBranches != null;
+        final java.util.ArrayDeque<Runnable> work = new java.util.ArrayDeque<>();
+        final Map<String, MutableCost> totals = new LinkedHashMap<>();
+        final Map<String, MutableCost> surplus = new LinkedHashMap<>();
+        final Map<String, MutableCost> missing = new LinkedHashMap<>();
+        final Map<RecipeTreeNode, Planned> planned = new java.util.IdentityHashMap<>();
+        final Map<RecipeTreeNode, Visit> visits = new java.util.IdentityHashMap<>();
+        final List<Cost> leftovers = new ArrayList<>();
+        final List<Cost> costs = new ArrayList<>();
+        final ToolUses planTools = new ToolUses();
+        final ToolUses stockTools = new ToolUses();
+        Plan nextPlan;
+        TreeInventory.Snapshot stock;
+        boolean tools;
+
+        AnalysisJob(java.util.function.Supplier<TreeInventory.Snapshot> stockSource) {
+            if (plan == null) {
+                work.add(() -> calculatePlan(root, units));
+                work.add(() -> each(surplus.values(), cost -> {
+                    if (cost.amount.signum() > 0) leftovers.add(new Cost(cost.stack, cost.alternatives,
+                        cost.amount, 0, PlannerAmount.ZERO));
+                }));
+                work.add(() -> nextPlan = new Plan(totals, List.copyOf(leftovers)));
             }
+            if (inventory) {
+                work.add(() -> {
+                    stock = stockSource.get();
+                    copyStock();
+                });
+                work.add(() -> calculateProgress(root, units));
+            }
+            work.add(() -> each((nextPlan != null ? nextPlan : plan).costs().entrySet(), this::cost));
         }
-        return new Plan(totals, List.copyOf(leftovers));
+
+        private Planned planned(RecipeTreeNode node) {
+            return planned.computeIfAbsent(node, ignored -> new Planned());
+        }
+
+        void copyStock() {
+            if (stock.copyNext()) work.push(this::copyStock);
+        }
+
+        <T> void each(Iterable<T> values, java.util.function.Consumer<T> action) {
+            var iterator = values.iterator();
+            work.push(new Runnable() {
+                public void run() {
+                    if (!iterator.hasNext()) return;
+                    work.push(this);
+                    action.accept(iterator.next());
+                }
+            });
+        }
+
+        void cost(Map.Entry<String, MutableCost> entry) {
+            MutableCost total = entry.getValue();
+            MutableCost lack = missing.get(entry.getKey());
+            PlannerAmount needed = !craftingMode ? total.amount : lack == null ? PlannerAmount.ZERO : lack.amount;
+            long supplied = !craftingMode ? 0L : FluidRecipeIntegration.fluidKey(total.stack).isPresent()
+                ? stock.totals().getOrDefault(IngredientKeys.ingredientKey(total.stack), 0L)
+                : TreeInventory.inventoryAmount(total.alternatives, stock.totals());
+            costs.add(new Cost(total.stack, total.alternatives, total.amount, supplied, needed));
+        }
+
+        void calculatePlan(RecipeTreeNode node, PlannerAmount desired) {
+            var slot = planned(node);
+            slot.amount = desired;
+            var remaining = CostLedger.consumeForNode(surplus, node, desired);
+            if (remaining.signum() <= 0) return;
+            var recipe = node.recipe;
+            if (recipe == null || node.children.isEmpty()) {
+                slot.cost = remaining;
+                CostLedger.addCost(totals, node, remaining);
+                return;
+            }
+            if (node.duplicatesTemplate()) {
+                slot.crafts = remaining.subtract(1);
+                each(node.children, child -> {
+                    var count = child.ingredientKey.equals(node.ingredientKey) ? PlannerAmount.ONE
+                        : slot.crafts.multiply(child.stack.getCount());
+                    if (count.signum() > 0) calculatePlan(child, count);
+                });
+                return;
+            }
+            long yield = recipe.outputAmount(node.ingredientKey);
+            var crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, yield)));
+            slot.crafts = crafts;
+            work.push(() -> {
+                CostLedger.addPlanRemainder(surplus, node.stack, crafts.multiply(yield).subtract(remaining));
+                each(recipe.outputsFor(node.ingredientKey), output -> {
+                    if (!IngredientKeys.ingredientKey(output).equals(node.ingredientKey)) {
+                        CostLedger.addPlanRemainder(surplus, output, crafts.multiply(output.getCount()));
+                    }
+                });
+            });
+            each(node.children, child -> {
+                var wear = ToolUses.wear(recipe, child.stack);
+                if (wear == null) {
+                    calculatePlan(child, crafts.multiply(child.stack.getCount()));
+                } else {
+                    work.push(() -> {
+                        var childSlot = planned(child);
+                        childSlot.amount = childSlot.amount.max(PlannerAmount.of(child.stack.getCount()));
+                    });
+                    calculatePlan(child, planTools.take(wear, child, crafts, unused -> {}));
+                }
+            });
+        }
+
+        void calculateProgress(RecipeTreeNode node, PlannerAmount desired) {
+            var available = stock.available();
+            var remaining = CostLedger.consumeForNode(available, node, desired);
+            if (remaining.signum() <= 0) return;
+            boolean supplied = desired.compareTo(remaining) > 0;
+            Progress state = supplied ? Progress.PARTIAL : Progress.UNSTARTED;
+            visits.put(node, new Visit(remaining, state));
+            var recipe = node.recipe;
+            if (recipe == null || node.children.isEmpty()) {
+                CostLedger.addCost(missing, node, remaining);
+                return;
+            }
+            if (node.duplicatesTemplate()) {
+                var copies = supplied ? remaining : remaining.subtract(1);
+                visits.put(node, new Visit(copies, state));
+                each(node.children, child -> {
+                    var count = child.ingredientKey.equals(node.ingredientKey)
+                        ? (supplied ? PlannerAmount.ZERO : PlannerAmount.ONE) : copies.multiply(child.stack.getCount());
+                    if (!count.isZero()) calculateProgress(child, count);
+                });
+                return;
+            }
+            var crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, recipe.outputAmount(node.ingredientKey))));
+            work.push(() -> {
+                // Consume the requested product once, after crediting every output slot.
+                if (FluidRecipeIntegration.fluidKey(node.stack).isPresent()) {
+                    CostLedger.consumeFluid(available, node.ingredientKey, TreeStacks.mapAmount(node.stack, remaining));
+                } else CostLedger.consumeItem(available, node.ingredientKey, remaining);
+            });
+            work.push(() -> each(recipe.outputsFor(node.ingredientKey),
+                output -> CostLedger.addSupply(available, output, crafts.multiply(output.getCount()))));
+            each(node.children, child -> {
+                if (!supplied) work.push(() -> {
+                    Visit visit = visits.get(child);
+                    if (visit == null || visit.state != Progress.UNSTARTED)
+                        visits.put(node, new Visit(remaining, Progress.PARTIAL));
+                });
+                var wear = ToolUses.wear(recipe, child.stack);
+                if (wear == null) calculateProgress(child, crafts.multiply(child.stack.getCount()));
+                else {
+                    tools = true;
+                    var count = stockTools.take(wear, child, crafts,
+                        found -> takeTools(child, available, stock.tools(), found));
+                    if (!count.isZero()) calculateProgress(child, count);
+                }
+            });
+        }
+
+        boolean advance(long deadline, int stepLimit) {
+            int quota = stepLimit;
+            while (!work.isEmpty()) {
+                if (quota-- == 0 || System.nanoTime() >= deadline) return false;
+                work.pop().run();
+            }
+            if (nextPlan != null) {
+                plan = nextPlan;
+                for (var node : chainNodes.values()) {
+                    var slot = planned.get(node);
+                    if (slot == null) {
+                        node.amount = PlannerAmount.ZERO;
+                        node.crafts = PlannerAmount.ZERO;
+                        node.cost = PlannerAmount.ZERO;
+                    } else {
+                        node.amount = slot.amount;
+                        node.crafts = slot.crafts;
+                        node.cost = slot.cost;
+                    }
+                }
+            }
+            progressPass.begin(inventory);
+            visits.forEach((node, visit) -> node.recordProgress(visit.remaining, visit.state));
+            if (requestedBranches != null) {
+                changeBranches(root, requestedBranches);
+                requestedBranches = null;
+                if (!craftingMode) progressPass.begin(false);
+            }
+            checkedTools = craftingMode && tools;
+            analyzedStock = craftingMode ? stock.revision() : null;
+            cachedAnalysis = new Analysis(List.copyOf(costs), plan.leftovers());
+            cachedCraftingSteps = null;
+            return true;
+        }
+    }
+
+    public boolean analysisCurrent() {
+        return requestedBranches == null && cachedAnalysis != null
+            && (!craftingMode || TreeInventory.revision().matches(analyzedStock, checkedTools));
+    }
+
+    public Analysis latestAnalysis() {
+        return requestedBranches == null ? cachedAnalysis : null;
+    }
+
+    public boolean advanceAnalysis(long deadline) {
+        if (analysisJob == null && analysisCurrent()) return true;
+        return advanceAnalysis(deadline, deadline == Long.MAX_VALUE ? Integer.MAX_VALUE : 512,
+            TreeInventory.Snapshot::new);
+    }
+
+    boolean advanceAnalysis(long deadline, int stepLimit, java.util.function.Supplier<TreeInventory.Snapshot> stockSource) {
+        if (analysisJob == null) {
+            analysisJob = new AnalysisJob(stockSource);
+        }
+        if (!analysisJob.advance(deadline, stepLimit)) return false;
+        analysisJob = null;
+        return true;
     }
 
     public Analysis analyze() {
-        TreeInventory.Revision stock = craftingMode ? TreeInventory.revision() : null;
-        if (cachedAnalysis != null && (stock == null || stock.matches(analyzedStock, checkedTools))) {
-            return cachedAnalysis;
-        }
-        PlannerAmount rootUnits = batches.multiply(rootStack.getCount());
-        if (plan == null) plan = buildPlan(rootUnits);
-        progressPass.begin(craftingMode);
-        checkedTools = false;
-        Map<String, MutableCost> missingCosts = new LinkedHashMap<>();
-        Map<String, Long> inventoryAmounts = Map.of();
-        if (craftingMode) {
-            inventoryAmounts = TreeInventory.inventoryAmounts();
-            toolUses = new ToolUses();
-            calculateProgress(root, rootUnits, TreeInventory.inventorySnapshot(), missingCosts);
-        }
-
-        List<Cost> costs = new ArrayList<>(plan.costs().size());
-        for (Map.Entry<String, MutableCost> entry : plan.costs().entrySet()) {
-            MutableCost total = entry.getValue();
-            MutableCost missingCost = craftingMode ? missingCosts.get(entry.getKey()) : null;
-            PlannerAmount missing = craftingMode ? (missingCost == null ? PlannerAmount.ZERO : missingCost.amount) : total.amount;
-            long supplied = !craftingMode ? 0L
-                : FluidRecipeIntegration.fluidKey(total.stack).isPresent()
-                    ? inventoryAmounts.getOrDefault(IngredientKeys.ingredientKey(total.stack), 0L)
-                    : TreeInventory.inventoryAmount(total.alternatives, inventoryAmounts);
-            costs.add(new Cost(total.stack, total.alternatives, total.amount, supplied, missing));
-        }
-
-        cachedAnalysis = new Analysis(List.copyOf(costs), plan.leftovers());
-        analyzedStock = stock;
-        cachedCraftingSteps = null;
+        advanceAnalysis(Long.MAX_VALUE);
         return cachedAnalysis;
     }
 
     /** The part of each entry in {@link Analysis#costs} that only goes into tools which are in stock already. */
     public List<PlannerAmount> toolCosts() {
-        analyze();
+        if (cachedAnalysis == null) analyze();
         Map<String, MutableCost> covered = new LinkedHashMap<>();
         collectToolCosts(root, false, covered);
         List<PlannerAmount> amounts = new ArrayList<>(plan.costs().size());
@@ -497,7 +694,7 @@ public final class RecipeTree {
     }
 
     public List<CraftStep> craftingSteps() {
-        analyze();
+        if (cachedAnalysis == null) analyze();
         if (cachedCraftingSteps == null) {
             var grouped = new LinkedHashMap<StepKey, StepTotals>();
             collectCraftSteps(root, grouped);
@@ -510,18 +707,17 @@ public final class RecipeTree {
         if (node == null || node.recipe == null) {
             return Optional.empty();
         }
-        analyze();
+        if (cachedAnalysis == null) analyze();
         return Optional.of(createCraftStep(node, PlannerAmount.ONE));
     }
 
-    public RecipeTree requestFor(CraftStep target) {
+    public Opening requestFor(CraftStep target) {
         if (target == null || target.nodePaths().isEmpty()) return null;
         RecipeTreeNode selected = chainNodes.get(target.nodePaths().get(0));
         if (selected == null || selected.recipe == null || !selected.recipe.ref().key().equals(target.recipe().key())) {
             return null;
         }
-        TreeInventory.refreshInventory();
-        return new RecipeTree(this, selected);
+        return new Opening(new RecipeTree(this, selected));
     }
 
     private RecipeTree(RecipeTree source, RecipeTreeNode selected) {
@@ -534,10 +730,11 @@ public final class RecipeTree {
         source.inputSelections.forEach((path, key) -> {
             if (path.startsWith(prefix)) inputSelections.put("root/" + path.substring(prefix.length()), key);
         });
-        rebuild();
     }
 
     private void invalidateAnalysis() {
+        analysisJob = null;
+        requestedBranches = null;
         plan = null;
         cachedAnalysis = null;
         cachedCraftingSteps = null;
@@ -548,120 +745,14 @@ public final class RecipeTree {
         return level == null ? Long.MIN_VALUE : System.nanoTime() / 50_000_000L;
     }
 
-    private void calculatePlan(
-        RecipeTreeNode node,
-        PlannerAmount desired,
-        Map<String, MutableCost> costs,
-        Map<String, MutableCost> remainders
-    ) {
-        node.amount = desired;
-        PlannerAmount remaining = CostLedger.consumeForNode(remainders, node, desired);
-        RecipeSnapshot recipe = node.recipe;
-        if (remaining.signum() <= 0) {
-            node.crafts = PlannerAmount.ZERO;
-            return;
-        }
-        if (recipe == null || node.children.isEmpty()) {
-            node.cost = remaining;
-            CostLedger.addCost(costs, node, remaining);
-            return;
-        }
-
-        if (node.duplicatesTemplate()) {
-            node.crafts = remaining.subtract(1);
-            for (RecipeTreeNode child : node.children) {
-                PlannerAmount count = child.ingredientKey.equals(node.ingredientKey) ? PlannerAmount.ONE
-                    : node.crafts.multiply(child.stack.getCount());
-                if (count.signum() > 0) calculatePlan(child, count, costs, remainders);
-            }
-            return;
-        }
-        long outputAmount = recipe.outputAmount(node.ingredientKey);
-        PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, outputAmount)));
-        node.crafts = crafts;
-        for (RecipeTreeNode child : node.children) {
-            var wear = ToolUses.wear(recipe, child.stack);
-            if (wear == null) {
-                calculatePlan(child, crafts.multiply(child.stack.getCount()), costs, remainders);
-                continue;
-            }
-            calculatePlan(child, toolUses.take(wear, child, crafts, stock -> {}), costs, remainders);
-            // One that another step already asked for is still in use here.
-            child.amount = child.amount.max(PlannerAmount.of(child.stack.getCount()));
-        }
-
-        PlannerAmount surplus = crafts.multiply(outputAmount).subtract(remaining);
-        CostLedger.addPlanRemainder(remainders, node.stack, surplus);
-        for (ItemStack output : recipe.outputsFor(node.ingredientKey)) {
-            if (!IngredientKeys.ingredientKey(output).equals(node.ingredientKey)) {
-                CostLedger.addPlanRemainder(remainders, output, crafts.multiply(output.getCount()));
-            }
-        }
-    }
-
-    private void calculateProgress(
-        RecipeTreeNode node,
-        PlannerAmount desired,
-        Map<String, MutableCost> available,
-        Map<String, MutableCost> missingCosts
-    ) {
-        PlannerAmount remaining = CostLedger.consumeForNode(available, node, desired);
-        if (remaining.signum() <= 0) return;
-        boolean supplied = desired.compareTo(remaining) > 0;
-        Progress state = supplied ? Progress.PARTIAL : Progress.UNSTARTED;
-        node.recordProgress(remaining, state);
-        RecipeSnapshot recipe = node.recipe;
-        if (recipe == null || node.children.isEmpty()) {
-            CostLedger.addCost(missingCosts, node, remaining);
-            return;
-        }
-
-        if (node.duplicatesTemplate()) {
-            PlannerAmount copies = supplied ? remaining : remaining.subtract(1);
-            node.recordProgress(copies, state);
-            for (RecipeTreeNode child : node.children) {
-                PlannerAmount count = child.ingredientKey.equals(node.ingredientKey) ? (supplied ? PlannerAmount.ZERO : PlannerAmount.ONE)
-                    : copies.multiply(child.stack.getCount());
-                if (!count.isZero()) calculateProgress(child, count, available, missingCosts);
-            }
-            return;
-        }
-        PlannerAmount crafts = remaining.ceilDiv(PlannerAmount.of(Math.max(1, recipe.outputAmount(node.ingredientKey))));
-        boolean childProgress = false;
-        for (RecipeTreeNode child : node.children) {
-            var wear = ToolUses.wear(recipe, child.stack);
-            if (wear == null) {
-                calculateProgress(child, crafts.multiply(child.stack.getCount()), available, missingCosts);
-            } else {
-                checkedTools = true;
-                PlannerAmount tools = toolUses.take(wear, child, crafts, found -> takeTools(child, available, found));
-                if (!tools.isZero()) calculateProgress(child, tools, available, missingCosts);
-            }
-            childProgress |= child.progress() != Progress.UNSTARTED;
-        }
-        if (node.progress() == Progress.UNSTARTED && childProgress) {
-            node.recordProgress(remaining, Progress.PARTIAL);
-        }
-        for (ItemStack output : recipe.outputsFor(node.ingredientKey)) {
-            PlannerAmount produced = crafts.multiply(output.getCount());
-            CostLedger.addSupply(available, output, produced);
-        }
-        // Consume the requested product once, not once per matching output slot.
-        if (FluidRecipeIntegration.fluidKey(node.stack).isPresent()) {
-            CostLedger.consumeFluid(available, node.ingredientKey, TreeStacks.mapAmount(node.stack, remaining));
-        } else {
-            CostLedger.consumeItem(available, node.ingredientKey, remaining);
-        }
-    }
-
     // From here on these tools are counted by their uses, so they must not be handed out as items as well.
-    private static void takeTools(RecipeTreeNode node, Map<String, MutableCost> available,
+    private static void takeTools(RecipeTreeNode node, Map<String, MutableCost> available, List<ItemStack> tools,
                                   java.util.function.Consumer<ItemStack> found) {
         Set<String> keys = new java.util.HashSet<>(node.explicitChoice ? List.of(node.ingredientKey) : node.alternativeKeys());
         keys.add(node.ingredientKey);
         keys.removeIf(key -> !available.containsKey(key));
         if (keys.isEmpty()) return;
-        TreeInventory.forEachStack(stack -> {
+        tools.forEach(stack -> {
             if (keys.contains(IngredientKeys.ingredientKey(stack))) found.accept(stack);
         });
         keys.forEach(available::remove);
@@ -727,11 +818,9 @@ public final class RecipeTree {
 
     private ExpansionBudget expansion;
 
-    public boolean refreshLimits() {
-        if (expansion != null && expansion.maxDepth == Config.TREE_MAX_DEPTH.get()
-            && expansion.maxNodes == Config.TREE_MAX_NODES.get()) return false;
-        rebuild();
-        return true;
+    public boolean limitsChanged() {
+        return expansion == null || expansion.maxDepth != Config.TREE_MAX_DEPTH.get()
+            || expansion.maxNodes != Config.TREE_MAX_NODES.get();
     }
 
     public int depthCutoff() {
@@ -779,6 +868,116 @@ public final class RecipeTree {
         }
     }
 
+    /** Client-thread construction. No partial nodes are visible to the session or transfers. */
+    /** A cold root lookup must also finish before a restore, shortcut or automatic edit can expand. */
+    public static final class LookupJob implements FrameQueue.Job<RecipeTree> {
+        private final RecipeLookup.Query query;
+        private final java.util.function.Function<List<RecipeRef>, Opening> choose;
+        private final long generation = CandidateSupply.recipeGeneration();
+        private long sliceNanos = 2_000_000L;
+        private Opening opening;
+        private boolean failed;
+
+        public LookupJob(ItemStack target, java.util.function.Function<List<RecipeRef>, Opening> choose) {
+            query = new RecipeLookup.Query(TreeStacks.copyStack(target));
+            this.choose = choose;
+        }
+
+        public LookupJob foreground() {
+            sliceNanos = 7_000_000L;
+            return this;
+        }
+
+        public boolean obsolete() { return failed || generation != CandidateSupply.recipeGeneration(); }
+        public boolean inputsChanged() { return opening.inputsChanged(); }
+        public boolean valid() { return opening != null && opening.valid(); }
+
+        public RecipeTree advance() {
+            long deadline = System.nanoTime() + sliceNanos;
+            if (opening == null) {
+                var choices = query.advance(deadline);
+                if (choices == null || System.nanoTime() >= deadline) return null;
+                opening = choose.apply(choices);
+                if (opening == null) {
+                    failed = true;
+                    return null;
+                }
+            }
+            return opening.advance(deadline);
+        }
+    }
+
+    public static final class Opening implements FrameQueue.Job<RecipeTree> {
+        private final RecipeTree tree;
+        private final long recipes = CandidateSupply.recipeGeneration();
+        private long sliceNanos = 2_000_000L;
+        private RecipeTreeExpander expander;
+        private long bookmarks;
+
+        private java.util.function.Predicate<RecipeTree> validate = result -> true;
+
+        private Opening(RecipeTree tree) {
+            this.tree = tree;
+        }
+
+        public Opening foreground() {
+            sliceNanos = 7_000_000L;
+            return this;
+        }
+
+        public void inheritPinnedInputs(RecipeTree previous) {
+            tree.inheritPinnedInputs(previous);
+        }
+
+        public boolean valid() {
+            return validate.test(tree);
+        }
+
+        public boolean obsolete() {
+            return recipes != CandidateSupply.recipeGeneration();
+        }
+
+        // A request can spend additional frames encoding hints after expansion.
+        public boolean inputsChanged() {
+            return bookmarks != NativeBookmarks.revision() || expander.stockChanged();
+        }
+
+        public RecipeTree advance() {
+            return advance(System.nanoTime() + sliceNanos);
+        }
+
+        public RecipeTree advance(long deadline) {
+            if (expander == null || bookmarks != NativeBookmarks.revision()) {
+                bookmarks = NativeBookmarks.revision();
+                tree.resetRoot();
+                expander = new RecipeTreeExpander(tree.resolutions, tree.inputSelections, tree.manual);
+                expander.begin(tree.root);
+            }
+            var result = expander.advance(deadline);
+            if (result == null) return null;
+            if (expander.stockChanged()) {
+                expander = null;
+                return null;
+            }
+            tree.finishExpansion(result);
+            return tree;
+        }
+    }
+
+    public static Opening manualOpening(RecipeSnapshot data) {
+        return new Opening(new RecipeTree(data, data.outputs().get(0), true, false));
+    }
+
+    public static Optional<Opening> open(IRecipeLayoutDrawable<?> layout) {
+        return open(layout, null, false);
+    }
+
+    public static Optional<Opening> open(IRecipeLayoutDrawable<?> layout, ItemStack selected, boolean manual) {
+        String id = selected == null || selected.isEmpty() ? null : IngredientKeys.ingredientKey(selected);
+        return RecipeLookup.snapshot(layout).flatMap(data -> outputFor(data, id)
+            .map(item -> new Opening(new RecipeTree(data, item, manual, false))));
+    }
+
     public static Optional<RecipeTree> build(IRecipeLayoutDrawable<?> rootLayout) {
         return build(rootLayout, null);
     }
@@ -802,22 +1001,7 @@ public final class RecipeTree {
             .findFirst();
     }
 
-    public static Optional<RecipeTree> restore(
-        RecipeRef rootRef,
-        String outputKey,
-        int outputCount,
-        PlannerAmount batches,
-        boolean craftingMode
-    ) {
-        return restore(rootRef, outputKey, outputCount, batches, craftingMode, false);
-    }
-
-    public static Optional<RecipeTree> restore(RecipeRef rootRef, String outputKey, int outputCount,
-                                  PlannerAmount batches, boolean craftingMode, boolean manual) {
-        return restore(rootRef, outputKey, outputCount, batches, craftingMode, manual, null, null, false);
-    }
-
-    public static Optional<RecipeTree> restore(
+    public static Optional<Opening> restore(
         RecipeRef rootRef,
         String outputKey,
         int outputCount,
@@ -830,7 +1014,8 @@ public final class RecipeTree {
     ) {
         var data = RecipeLookup.snapshot(rootRef);
         if (data == null || data.outputs().isEmpty()) return Optional.empty();
-        var item = outputFor(data, outputKey).orElseGet(() -> data.outputs().get(0));
+        var item = outputFor(data, outputKey).orElse(null);
+        if (item == null) return Optional.empty();
         var output = TreeStacks.copyStack(item);
         if (outputCount > 0) output.setCount(Math.min(outputCount, output.getMaxStackSize()));
 
@@ -840,14 +1025,7 @@ public final class RecipeTree {
         if (restoredResolutions != null) tree.resolutions.putAll(restoredResolutions);
         if (restoredInputs != null) tree.inputSelections.putAll(restoredInputs);
         tree.rootOutputExplicit = explicitOutput && data.outputs().size() > 1;
-        tree.rebuild();
-        return Optional.of(tree);
+        return Optional.of(new Opening(tree));
     }
 
-    private static void resetAmounts(RecipeTreeNode node) {
-        node.amount = PlannerAmount.ZERO;
-        node.crafts = PlannerAmount.ZERO;
-        node.cost = PlannerAmount.ZERO;
-        for (RecipeTreeNode child : node.children) resetAmounts(child);
-    }
 }
