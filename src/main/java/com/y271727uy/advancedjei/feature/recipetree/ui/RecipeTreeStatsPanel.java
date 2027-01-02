@@ -18,9 +18,13 @@ import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 final class RecipeTreeStatsPanel {
@@ -31,6 +35,8 @@ final class RecipeTreeStatsPanel {
     private record Slot(Section section, String key, Entry entry) {}
 
     private final List<List<Slot>> rows = new ArrayList<>();
+    private final OutputChances outputChances;
+    private final Map<String, List<Component>> chanceLines = new HashMap<>();
     private RecipeTreeStats stats;
     private Analysis lastAnalysis;
     private Entry inspected;
@@ -40,6 +46,29 @@ final class RecipeTreeStatsPanel {
     private int grab = -1;
     private String selected;
     private int cursor;
+
+    RecipeTreeStatsPanel(OutputChances outputChances) {
+        this.outputChances = outputChances;
+    }
+
+    // Both totals use the same ingredient key. Only inspect sources of visible entries.
+    private List<Component> chances(Slot slot) {
+        if (slot.section() != Section.OUTPUTS && slot.section() != Section.LEFTOVERS) return List.of();
+        String key = slot.key();
+        var cached = chanceLines.get(key);
+        if (cached != null) return cached;
+        var lines = new LinkedHashSet<Component>();
+        boolean ready = true;
+        for (var recipe : stats.outputSources.getOrDefault(key, Set.of())) {
+            for (var hint : outputChances.get(recipe)) {
+                if (key.equals(hint.key())) lines.add(hint.line());
+            }
+            ready &= outputChances.ready(recipe);
+        }
+        var result = List.copyOf(lines);
+        if (ready) chanceLines.put(key, result);
+        return result;
+    }
 
     void resize(int width, int height) {
         this.width = width;
@@ -71,6 +100,7 @@ final class RecipeTreeStatsPanel {
         if (!open) return;
         if (stats == null || lastAnalysis != analysis) {
             stats = new RecipeTreeStats(tree, analysis);
+            chanceLines.clear();
             lastAnalysis = analysis;
         }
         inventory = tree.craftingMode();
@@ -277,14 +307,15 @@ final class RecipeTreeStatsPanel {
         String text = amount.fitsLong() ? RecipeTreeFormat.formatNumber(amount.longValue()) : TreeAmounts.compact(amount);
         if (machine) {
             drawMachine(g, entry, x + 1, y + 1, 16, 0);
-            number(g, font, "\u00D7" + text, x, y, true, true);
-            number(g, font, Integer.toString(stats.recipeCounts.get(slot.key())), x, y, false, false);
+            number(g, font, "\u00D7" + text, x, y, true, true, WHITE);
+            number(g, font, Integer.toString(stats.recipeCounts.get(slot.key())), x, y, false, false, WHITE);
         } else {
             var stack = entry.stack();
             if (!FluidRecipeIntegration.render(g, stack, x + 1, y + 1)) g.renderItem(stack, x + 1, y + 1);
             if (entry.category() != null) drawMachine(g, entry, x, y, 9, 200);
             boolean fluid = entry.category() == null && FluidRecipeIntegration.treeFluid(stack).isPresent();
-            number(g, font, fluid ? FluidRecipeIntegration.formatAmount(amount) : text, x, y, fluid, false);
+            number(g, font, fluid ? FluidRecipeIntegration.formatAmount(amount) : text, x, y, fluid, false,
+                chances(slot).isEmpty() ? WHITE : OutputChances.ORANGE);
         }
     }
 
@@ -303,13 +334,13 @@ final class RecipeTreeStatsPanel {
         g.pose().popPose();
     }
 
-    private void number(GuiGraphics g, Font font, String text, int x, int y, boolean left, boolean upper) {
+    private void number(GuiGraphics g, Font font, String text, int x, int y, boolean left, boolean upper, int color) {
         int length = Math.max(1, font.width(text));
         float scale = Math.min(0.8f, 16f / length);
         g.pose().pushPose();
         g.pose().translate(x + (left ? 1 : 17 - length * scale), y + (upper ? 1 : 17 - 8 * scale), 380);
         g.pose().scale(scale, scale, 1);
-        g.drawString(font, text, 0, 0, WHITE);
+        g.drawString(font, text, 0, 0, color);
         g.pose().popPose();
     }
 
@@ -326,6 +357,11 @@ final class RecipeTreeStatsPanel {
             if (entry.category() != null) tip.add(entry.category().getTitle());
             String unit = entry.category() == null && fluid.isPresent() ? " mB" : "";
             tip.add(title(slot.section()).copy().append("  " + TreeAmounts.full(entry.amount()) + unit));
+            var hints = chances(slot);
+            if (!hints.isEmpty()) {
+                tip.addAll(hints);
+                tip.add(label("chance_hint").copy().withStyle(ChatFormatting.GRAY));
+            }
             if (inventory && (slot.section() == Section.INPUTS || slot.section() == Section.MISSING
                 || slot.section() == Section.STOCK)) {
                 Entry required = stats.sections.get(Section.INPUTS).get(slot.key());

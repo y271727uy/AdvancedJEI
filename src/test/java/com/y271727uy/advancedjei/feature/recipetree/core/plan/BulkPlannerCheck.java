@@ -179,6 +179,28 @@ public final class BulkPlannerCheck {
         if (large.advance(System.nanoTime() + 60_000_000_000L) != Status.SUCCESS) throw new AssertionError("network: " + large.status());
         network.replay(large, 1_000_000, mines);
 
+        // Every layer has larger batches from other materials. They hardly fit together, and the stock leaves no room, so
+        // only the single ones work out. With so many equal choices, weighing routes also has to get past a standstill.
+        var tight = new BulkPlannerCheck();
+        int across = 32, down = 20;
+        long[] batch = {1, 3, 5, 7, 11, 13, 17, 19};
+        tight.recipe("tower", 1, java.util.stream.IntStream.range(0, across).mapToObj(i -> "1 t0_" + i).toArray(String[]::new));
+        for (int layer = 0; layer < down; layer++) for (int i = 0; i < across; i++) for (int route = 0; route < batch.length; route++) {
+            tight.recipe("t" + layer + "_" + i, batch[route], batch[route] + " t" + (layer + 1) + "_" + (i + route) % across,
+                batch[route] + " t" + (layer + 1) + "_" + (i + route + 1) % across);
+        }
+        var routes = new HashMap<String, List<Recipe<String>>>();
+        for (var recipe : tight.recipes) routes.computeIfAbsent(recipe.output(), key -> new ArrayList<>()).add(recipe);
+        var ground = new HashMap<String, Long>();
+        for (int i = 0; i < across; i++) ground.put("t" + down + "_" + i, 257L << down);
+        for (var expected : List.of(Status.SUCCESS, Status.MISSING)) {
+            var tower = new BulkPlanner<String>(input -> routes.getOrDefault(input.options().get(0), List.of()),
+                ground, tight.recipes.get(0), 257, 20_000);
+            if (tower.advance(System.nanoTime() + 60_000_000_000L) != expected) throw new AssertionError("tower: " + tower.status());
+            if (expected == Status.SUCCESS) tight.replay(tower, 257, ground);
+            ground.merge("t" + down + "_0", -1L, Long::sum);
+        }
+
         // More planks than fit into a long, and an amount beyond every limit, which is refused.
         chain.expect(Status.SUCCESS, Long.MAX_VALUE / 4, Map.of("log", Long.MAX_VALUE));
         var endless = new BulkPlannerCheck().recipe("goal", 1, "1 e400");

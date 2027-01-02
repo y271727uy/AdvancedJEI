@@ -55,6 +55,29 @@ public final class GrowthLoopsCheck {
         }
     }
 
+    /** The loop lacks what it needs to get started, which is an order of its own. */
+    private static void start(Status expected, long amount, Map<String, Long> stock, List<Recipe<String>> recipes) throws InterruptedException {
+        var first = new BulkPlanner<String>(input -> recipes.stream().filter(each -> input.options().contains(each.output())).toList(), stock, recipes.get(0), amount);
+        if (first.advance(System.nanoTime() + 10_000_000_000L) != Status.MISSING) throw new AssertionError("needed no loop");
+        var growth = new GrowthLoops<>(first.known(), recipes.get(0), stock);
+        if (!growth.possible()) {
+            // Nothing can ever start it.
+            if (expected != Status.MISSING) throw new AssertionError("no loop");
+            return;
+        }
+        if (growth.find(() -> {})) throw new AssertionError("found a loop that cannot start");
+        if (!growth.gains()) throw new AssertionError("does not know that it gains");
+        var steps = new LoopOrder<>(first.known(), recipes.get(0), com.y271727uy.computatio.api.amount.PlannerAmount.of(amount), stock).solve(() -> {});
+        if ((steps != null ? Status.SUCCESS : Status.MISSING) != expected) throw new AssertionError("not " + expected);
+        if (steps == null) return;
+        var ledger = new HashMap<>(stock);
+        for (var step : steps) {
+            for (var supply : step.supplies()) supply.forEach((key, used) -> take(ledger, key, used.longValueExact()));
+            ledger.merge(step.recipe().output(), step.times().longValueExact() * step.recipe().yield(), Long::sum);
+        }
+        if (ledger.get(recipes.get(0).output()) != amount) throw new AssertionError("made " + ledger);
+    }
+
     // Compared by instance like the materials of the game, so nothing here may depend on hashes.
     private static final class Material {}
 
@@ -128,6 +151,12 @@ public final class GrowthLoopsCheck {
             for (int i = 0; i < 4; i++) if (!found(seed).equals(first)) throw new AssertionError("loops of book " + seed + " vary");
         }
         if (books < 20) throw new AssertionError("only " + books + " books with loops");
+        // The first template has to be made, from the very gems that the copies need.
+        var starter = recipe("template", 1, "5 gem", "1 book");
+        var made = List.of(tools.get(0), copy, starter);
+        start(Status.SUCCESS, 10, Map.of("gem", 68L, "rock", 9L, "ingot", 10L, "book", 1L), made);
+        start(Status.MISSING, 10, Map.of("gem", 67L, "rock", 9L, "ingot", 10L, "book", 1L), made);
+        start(Status.MISSING, 10, Map.of("gem", 68L, "rock", 9L, "ingot", 10L), made);
         System.out.println("growth loops OK");
     }
 }

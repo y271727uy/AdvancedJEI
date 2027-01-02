@@ -105,6 +105,8 @@
   "advancedjei.recipe_tree.stats.stock": "原材料库存",
   "advancedjei.recipe_tree.stats.outputs": "全部产出（含中间产物）",
   "advancedjei.recipe_tree.stats.leftovers": "副产物与余量",
+  "advancedjei.recipe_tree.chance_notice": "存在概率配方",
+  "advancedjei.recipe_tree.stats.chance_hint": "统计数量未考虑产出概率",
   "advancedjei.recipe_tree.stats.plan": "计划合成次数",
   "advancedjei.recipe_tree.stats.pending": "仍需合成次数",
   "advancedjei.recipe_tree.stats.ready": "材料齐备的合成次数",

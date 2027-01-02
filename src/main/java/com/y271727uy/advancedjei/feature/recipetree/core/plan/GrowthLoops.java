@@ -25,11 +25,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * Finds recipes which multiply a material by feeding it back, such as copying a template. BulkPlanner never lets a
  * recipe feed itself. So one lap of such a loop becomes a single recipe that takes the outside materials and yields
- * the net gain. What the loop needs to get started has to be in stock, and is still there after every lap.
+ * the net gain. What the loop needs to get started has to be in stock, and is still there after every lap. Small
+ * orders for which that is not enough are for {@link LoopOrder}.
  *
  * <p>The search for a loop has an allowance, and whether that lasts can depend on the order of the recipes. So the
  * order is fixed: the ordered recipe first, then the others as the recipe book was asked for them. An unlucky order
@@ -64,7 +66,6 @@ public final class GrowthLoops<K> {
     private static final long TRY_WORK = 10_000;
     // More than this is never needed to get started.
     private static final long MAX_SEED = 64;
-
     // A recipe with its flexible inputs settled as far as the loop is concerned. Null means an outside material.
     private record Variant<K>(Recipe<K> recipe, List<K> inside) {}
 
@@ -81,8 +82,12 @@ public final class GrowthLoops<K> {
     private Lap<K> rootLap;
     // Recipes whose inputs can all be had somehow, and the groups of materials which lead back to themselves.
     private final List<Recipe<K>> usable = new ArrayList<>();
+    // The usable recipes that make or take something of a group. Large books have many groups, all of them small.
+    private final Map<Set<K>, List<Recipe<K>>> near = new IdentityHashMap<>();
     private final Set<K> reachable = new HashSet<>();
     private final List<Set<K>> groups = new ArrayList<>();
+    // Groups of which nothing is in stock.
+    private final List<Set<K>> dormant = new ArrayList<>();
     private final List<Open<K>> undecided = new ArrayList<>();
     private long allowance = TRY_WORK;
 
@@ -100,7 +105,7 @@ public final class GrowthLoops<K> {
         for (var each : known.values()) all.addAll(each);
         var routes = Implicatio.<K, Recipe<K>>builder();
         for (var recipe : all) if (recipes.add(recipe)) {
-            routes.edge(recipe, recipe.inputs().stream().map(Input::options).toList(), List.of(recipe.output()));
+            routes.edge(recipe, recipe.inputs().stream().map(Input::options).toList(), Stream.concat(Stream.of(recipe.output()), recipe.sides().keySet().stream()).toList());
         }
         stock.forEach((key, held) -> { if (held > 0) reachable.add(key); });
         var reach = routes.build().reach(reachable);
@@ -116,10 +121,25 @@ public final class GrowthLoops<K> {
         for (var group : Graphs.stronglyConnectedComponents(uses.keySet(), (K key) -> uses.getOrDefault(key, Set.of()))) {
             K first = group.get(0);
             if (group.size() == 1 && !uses.getOrDefault(first, Set.of()).contains(first)) continue;
-            if (group.stream().anyMatch(member -> stock.getOrDefault(member, 0L) > 0)) groups.add(new LinkedHashSet<>(group));
+            add(new LinkedHashSet<>(group));
         }
-        return !groups.isEmpty();
+        var home = new HashMap<K, Set<K>>();
+        for (var members : all()) {
+            near.put(members, new ArrayList<>());
+            for (K member : members) home.put(member, members);
+        }
+        for (var recipe : usable) {
+            Set<Set<K>> touched = Collections.newSetFromMap(new IdentityHashMap<>());
+            touched.add(home.get(recipe.output()));
+            for (var input : recipe.inputs()) for (K option : input.options()) touched.add(home.get(option));
+            for (var members : touched) if (members != null) near.get(members).add(recipe);
+        }
+        return !home.isEmpty();
     }
+
+    private void add(Set<K> members) { (members.stream().anyMatch(member -> stock.getOrDefault(member, 0L) > 0) ? groups : dormant).add(members); }
+
+    private List<Set<K>> all() { return Stream.concat(groups.stream(), dormant.stream()).toList(); }
 
     /** The recipe as a loop of its own if it insists on its own output and more comes back, otherwise null. */
     public static <K> Lap<K> self(Recipe<K> recipe, Map<K, Long> stock) {
@@ -128,6 +148,16 @@ public final class GrowthLoops<K> {
         for (var input : recipe.inputs()) inside.add(input.options().equals(own) ? recipe.output() : null);
         if (Collections.frequency(inside, null) == inside.size()) return null;
         return new GrowthLoops<>(Map.of(), recipe, stock).lap(List.of(new Variant<>(recipe, inside)), List.of(0), recipe.output());
+    }
+
+    /** Whether there is a loop that could multiply something if only it got started. Call {@link #possible} first. */
+    public boolean gains() {
+        for (var members : all()) {
+            var variants = new ArrayList<Variant<K>>();
+            for (var recipe : near.get(members)) if (members.contains(recipe.output()) && !settle(recipe, members, variants)) return true;
+            if (!isConservingOrLossy(variants, members)) return true;
+        }
+        return false;
     }
 
     /** All loops found, by their combined recipe. */
@@ -145,7 +175,9 @@ public final class GrowthLoops<K> {
         var origin = origins.getOrDefault(input, input);
         var producers = known.getOrDefault(origin, List.of());
         var result = new ArrayList<Recipe<K>>();
-        for (var recipe : producers) if (input.options().contains(recipe.output())) result.add(recipe);
+        for (var recipe : producers) {
+            if (input.options().stream().anyMatch(option -> option.equals(recipe.output()) || recipe.sides().containsKey(option))) result.add(recipe);
+        }
         for (var lap : laps) {
             // Respect recipes which the player has ruled out for this input.
             if (lap != rootLap && input.options().contains(lap.recipe().output())
@@ -182,7 +214,7 @@ public final class GrowthLoops<K> {
         for (var members : groups) {
             check.checkpoint();
             // Recipes which multiply their own output. Everything else they need counts as an outside material.
-            for (var recipe : usable) if (members.contains(recipe.output())) {
+            for (var recipe : near.get(members)) if (members.contains(recipe.output())) {
                 K output = recipe.output();
                 boolean hasStrictOwn = false;
                 for (var input : recipe.inputs()) {
@@ -209,12 +241,12 @@ public final class GrowthLoops<K> {
             }
 
             var variants = new ArrayList<Variant<K>>();
-            for (var recipe : usable) if (members.contains(recipe.output()) && !settle(recipe, members, variants)) break;
+            for (var recipe : near.get(members)) if (members.contains(recipe.output()) && !settle(recipe, members, variants)) break;
             if (variants.isEmpty() || variants.size() > MAX_VARIANTS || members.size() == 1 && variants.size() == 1) continue;
             if (isConservingOrLossy(variants, members)) continue;
             var wanted = new LinkedHashSet<K>();
             if (members.contains(root.output())) wanted.add(root.output());
-            for (var recipe : usable) if (recipe == root || !members.contains(recipe.output())) {
+            for (var recipe : near.get(members)) if (recipe == root || !members.contains(recipe.output())) {
                 for (var input : recipe.inputs()) for (K option : input.options()) if (members.contains(option)) wanted.add(option);
             }
             for (K goal : wanted) {

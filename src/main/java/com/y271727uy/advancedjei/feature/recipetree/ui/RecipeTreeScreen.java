@@ -54,13 +54,14 @@ public final class RecipeTreeScreen extends Screen {
     private final TreeTask<TreeShape.Result> layoutTask = new TreeTask<>();
     private final TreeTask<PlannerAmount> batchTask = new TreeTask<>();
     private RecipeTree activeTree;
+    private final OutputChances outputChances = new OutputChances();
     private RecipeTreeNode layoutRoot;
     private boolean awaitingEdit;
     private boolean awaitingAnalysis;
     private boolean centerAfterEdit;
     private long waitNoticeSince;
     private RecipeTree.Opening opening;
-    private final RecipeTreeStatsPanel stats = new RecipeTreeStatsPanel();
+    private final RecipeTreeStatsPanel stats = new RecipeTreeStatsPanel(outputChances);
     private final Screen parent;
     // In the order of the icons in recipe_tree_views.png.
     private enum View { TREE, LOCAL, REGION }
@@ -242,6 +243,7 @@ public final class RecipeTreeScreen extends Screen {
         boolean keepDisplayed = tree != null && tree == activeTree && tree.root() == layoutRoot
             && !visibleNodes.isEmpty();
         if (activeTree != null && activeTree != tree) activeTree.cancelCycles(true);
+        if (activeTree != tree) outputChances.clear();
         activeTree = tree;
         awaitingAnalysis = false;
         awaitingEdit = tree != null && RecipeTreeSession.refreshLimits(tree);
@@ -630,6 +632,7 @@ public final class RecipeTreeScreen extends Screen {
         if (tree == null) {
             renderWelcome(graphics);
         } else {
+            outputChances.beginFrame(hovered == null ? null : hovered.recipe());
             graphics.pose().pushPose();
             graphics.enableScissor(0, 0, stats.canvasWidth(), height);
             // Offsets are expressed in tree coordinates. Applying them after
@@ -786,12 +789,24 @@ public final class RecipeTreeScreen extends Screen {
         }
     }
 
+    private List<Component> chances(RecipeTreeNode node) {
+        if (node.recipe() == null) return List.of();
+        var hints = outputChances.get(node.recipe());
+        if (hints.isEmpty()) return List.of();
+        var lines = new ArrayList<Component>(hints.size() + 1);
+        lines.add(Component.translatable("advancedjei.recipe_tree.chance_notice")
+            .withStyle(style -> style.withColor(OutputChances.ORANGE & 0xFFFFFF)));
+        for (var hint : hints) lines.add(hint.line());
+        return lines;
+    }
+
     private void drawNode(GuiGraphics graphics, RecipeTreeNode node, boolean hovered) {
         int width = nodeWidth(node);
         int left = node.x() - width / 2;
         int top = node.y() - NODE_HEIGHT / 2;
         if (node.recipe() != null) {
-            int border = node.cycle() ? 0xFFFF5555 : RecipeTreeFormat.lineColor(displayProgress(node), hovered);
+            int border = node.cycle() ? 0xFFFF5555
+                : !outputChances.get(node.recipe()).isEmpty() ? OutputChances.ORANGE : RecipeTreeFormat.lineColor(displayProgress(node), hovered);
             graphics.renderOutline(left, top, width, NODE_HEIGHT, border);
             IDrawable icon = RecipeTreeFavorites.categoryIcon(node.recipe().ref().category());
             if (icon != null) {
@@ -960,6 +975,7 @@ public final class RecipeTreeScreen extends Screen {
                 List<Component> lines = new ArrayList<>();
                 lines.add(FluidRecipeIntegration.treeFluid(node.stack()).map(fluid -> fluid.getDisplayName())
                     .orElseGet(() -> node.stack().getHoverName()));
+                lines.addAll(chances(node));
                 lines.add(Component.translatable("advancedjei.recipe_tree.shared", members.size()));
                 for (int i = 0; i < members.size(); i++) {
                     var member = members.get(i);
@@ -980,10 +996,14 @@ public final class RecipeTreeScreen extends Screen {
                 graphics.renderTooltip(font, hint, mouseX, mouseY);
             } else if (node.cycle()) {
                 RecipeTreeCycleTooltip.render(graphics, font, RecipeTreeSession.tree(), node, mouseX, mouseY);
-            } else if ((hasUnfixedAlternatives(node) || node.isOutputChoice()) && isItemArea(node, mouseX, mouseY)) {
-                renderAlternativeTooltip(graphics, node, mouseX, mouseY);
             } else if (isCategoryArea(node, mouseX, mouseY) && node.recipe() != null) {
-                graphics.renderTooltip(font, node.recipe().ref().category().getTitle(), mouseX, mouseY);
+                var lines = new ArrayList<Component>();
+                lines.add(node.recipe().ref().category().getTitle());
+                lines.addAll(chances(node));
+                graphics.renderTooltip(font, lines, Optional.empty(), mouseX, mouseY);
+            } else if ((node.recipe() != null && !outputChances.get(node.recipe()).isEmpty())
+                || ((hasUnfixedAlternatives(node) || node.isOutputChoice()) && isItemArea(node, mouseX, mouseY))) {
+                renderNodeTooltip(graphics, node, mouseX, mouseY);
             } else {
                 stackTooltip(graphics, node.stack(), mouseX, mouseY);
             }
@@ -1000,7 +1020,7 @@ public final class RecipeTreeScreen extends Screen {
         if (!FluidRecipeIntegration.renderTooltip(gui, item, x, y)) gui.renderTooltip(font, item, x, y);
     }
 
-    private void renderAlternativeTooltip(GuiGraphics gui, RecipeTreeNode entry, int x, int y) {
+    private void renderNodeTooltip(GuiGraphics gui, RecipeTreeNode entry, int x, int y) {
         var jei = DirectoryRecipePlugin.getJeiRuntime();
         var item = entry.stack();
         if (jei == null) {
@@ -1012,7 +1032,10 @@ public final class RecipeTreeScreen extends Screen {
         FluidRecipeIntegration.toTyped(manager, single).ifPresentOrElse(ingredient -> {
             var box = new JeiTooltip();
             JeiTooltipIntegration.addIngredientTooltip(box, manager, ingredient);
-            JeiTooltipIntegration.addAlternatives(box, jei, entry.alternatives());
+            box.addAll(chances(entry));
+            if (hasUnfixedAlternatives(entry) || entry.isOutputChoice()) {
+                JeiTooltipIntegration.addAlternatives(box, jei, entry.alternatives());
+            }
             var pose = gui.pose();
             pose.pushPose();
             pose.translate(0, 0, 700);

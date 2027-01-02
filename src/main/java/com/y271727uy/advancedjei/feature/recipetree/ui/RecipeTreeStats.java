@@ -2,6 +2,7 @@ package com.y271727uy.advancedjei.feature.recipetree.ui;
 
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Analysis;
 import com.y271727uy.advancedjei.feature.recipetree.core.model.Progress;
+import com.y271727uy.advancedjei.feature.recipetree.core.model.RecipeSnapshot;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTree;
 import com.y271727uy.advancedjei.feature.recipetree.core.tree.RecipeTreeNode;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.IngredientKeys;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,6 +32,7 @@ final class RecipeTreeStats {
     final Map<Section, Map<String, Entry>> sections = new EnumMap<>(Section.class);
     final Map<String, List<RecipeTreeNode>> matches = new LinkedHashMap<>();
     final Map<String, Integer> recipeCounts = new LinkedHashMap<>();
+    final Map<String, Set<RecipeSnapshot>> outputSources = new LinkedHashMap<>();
     final Set<String> recipes = new HashSet<>();
     PlannerAmount total = PlannerAmount.ZERO;
 
@@ -69,7 +72,9 @@ final class RecipeTreeStats {
             add(Section.CATEGORIES, type, ItemStack.EMPTY, category, count);
             add(Section.PLAN, key, node.stack(), category, count);
             for (var output : recipe.outputsFor(node.ingredientKey())) {
-                add(Section.OUTPUTS, IngredientKeys.ingredientKey(output), output, null,
+                String outputKey = IngredientKeys.ingredientKey(output);
+                outputSources.computeIfAbsent(outputKey, ignored -> new LinkedHashSet<>()).add(recipe);
+                add(Section.OUTPUTS, outputKey, output, null,
                     TreeStacks.mapAmount(output, count.multiply(output.getCount())));
             }
         }

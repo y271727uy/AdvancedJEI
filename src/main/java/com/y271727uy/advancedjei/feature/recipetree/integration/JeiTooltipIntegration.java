@@ -2,7 +2,9 @@ package com.y271727uy.advancedjei.feature.recipetree.integration;
 
 
 import mezz.jei.api.constants.VanillaTypes;
+import mezz.jei.api.gui.ingredient.IRecipeSlotDrawable;
 import mezz.jei.api.ingredients.IIngredientRenderer;
+import mezz.jei.api.ingredients.IIngredientType;
 import mezz.jei.api.ingredients.ITypedIngredient;
 import mezz.jei.api.runtime.IIngredientManager;
 import mezz.jei.api.runtime.IJeiRuntime;
@@ -30,6 +32,7 @@ public final class JeiTooltipIntegration {
         "mezz.jei.library.gui.ingredients.TagContentTooltipComponent";
 
     private static final Method SAFE_TOOLTIP_METHOD = resolveSafeTooltipMethod();
+    private static final Method SLOT_RENDERER = resolveSlotRenderer();
     private static final TagContentFactory TAG_CONTENT_FACTORY = resolveTagContentFactory();
     private static CachedAlternatives cachedAlternatives;
 
@@ -58,6 +61,33 @@ public final class JeiTooltipIntegration {
             }
         }
         return null;
+    }
+
+    // JEI's public slot view does not expose per-slot renderer overrides.
+    private static Method resolveSlotRenderer() {
+        try {
+            var type = Class.forName("mezz.jei.library.gui.ingredients.RecipeSlot", false,
+                JeiTooltipIntegration.class.getClassLoader());
+            var method = type.getDeclaredMethod("getIngredientRenderer", IIngredientType.class);
+            return method.trySetAccessible() ? method : null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    // Some custom renderers only implement the pre-player rich tooltip overload.
+    // The newer JEI default overload delegates to the plain list instead.
+    @SuppressWarnings({"unchecked", "deprecation", "removal"})
+    public static <T> void addSlotRendererTooltip(JeiTooltip tooltip, IRecipeSlotDrawable slot,
+                                                   IIngredientManager manager, ITypedIngredient<T> ingredient) {
+        if (SLOT_RENDERER == null || !SLOT_RENDERER.getDeclaringClass().isInstance(slot)) return;
+        try {
+            var renderer = (IIngredientRenderer<T>) SLOT_RENDERER.invoke(slot, ingredient.getType());
+            if (renderer == null || renderer == manager.getIngredientRenderer(ingredient.getType())) return;
+            renderer.getTooltip(tooltip, ingredient.getIngredient(), TooltipFlag.Default.NORMAL);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // Renderer overrides are optional.
+        }
     }
 
     private static TagContentFactory resolveTagContentFactory() {

@@ -830,7 +830,8 @@ final class CraftPlanner {
             // The whole-order planner tracks tools by their uses, not by single items.
             if (!creditRemainders && !repeatable) {
                 tools = tools(recipe, inputs, remainders, stride, width);
-                repeatable = tools != 0;
+                repeatable = tools >= 0;
+                tools = Math.max(0, tools);
             }
         } else if (customStation != null) {
             var safeInputs = inputs.stream().map(ItemStack::copy).toList();
@@ -849,9 +850,9 @@ final class CraftPlanner {
         return new Operation(planned, List.copyOf(inputs), output.copy(), isRoot, batchable, repeatable, tools, 1);
     }
 
-    // The inputs which come back as foretold. Zero if anything else is left over or damageable.
+    // The tools among the inputs. Negative if anything is left over that was not foretold.
     private static int tools(CraftingRecipe recipe, List<ItemStack> inputs, List<ItemStack> remainders, int stride, int width) {
-        if (recipe.getClass() != ShapedRecipe.class && recipe.getClass() != ShapelessRecipe.class) return 0;
+        if (recipe.getClass() != ShapedRecipe.class && recipe.getClass() != ShapelessRecipe.class) return -1;
         int tools = 0;
         int expected = 0;
         for (int i = 0, input = 0; i < recipe.getIngredients().size(); i++) {
@@ -859,16 +860,21 @@ final class CraftPlanner {
             ItemStack used = inputs.get(input);
             if (!BulkCraft.consumed(used)) {
                 var wear = ToolWear.of(used);
-                if (wear == null) return 0;
                 ItemStack left = remainders.get(i / stride * width + i % stride);
+                if (wear == null) {
+                    if (left.isEmpty() || !ItemStack.matches(left, BulkCraft.left(used))) return -1;
+                    expected++;
+                    input++;
+                    continue;
+                }
                 if (left.isEmpty() ? wear.safeUses(used) > 0 : left.getCount() != 1 || !ToolWear.same(left, used)
-                    || wear.certain() && left.getDamageValue() != used.getDamageValue() + wear.damage()) return 0;
+                    || wear.certain() && left.getDamageValue() != used.getDamageValue() + wear.damage()) return -1;
                 if (!left.isEmpty()) expected++;
                 tools |= 1 << input;
             }
             input++;
         }
-        return remainders.stream().filter(each -> !each.isEmpty()).count() == expected ? tools : 0;
+        return remainders.stream().filter(each -> !each.isEmpty()).count() == expected ? tools : -1;
     }
 
     private boolean finish(ServerPlayer player, Frame frame) {

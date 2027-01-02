@@ -3,6 +3,7 @@ package com.y271727uy.advancedjei.feature.recipetree.server;
 import com.y271727uy.advancedjei.feature.recipetree.core.util.ToolWear;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.BulkPlanner;
 import com.y271727uy.advancedjei.feature.recipetree.core.plan.GrowthLoops;
+import com.y271727uy.advancedjei.feature.recipetree.core.plan.LoopOrder;
 import com.y271727uy.computatio.api.amount.PlannerAmount;
 import com.y271727uy.computatio.api.math.SafeMath;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
@@ -16,7 +17,8 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 // Translates recipes, tags and tree hints for BulkPlanner, then unrolls its answer into single crafts.
-// Tools are counted by the crafts they are good for. Recipes with other remainders or custom logic are left to the
+// Tools are counted by the crafts they are good for, and what is left of other ingredients, such as an empty bucket, is
+// a side product. Recipes with custom logic are left to the
 // backtracking planner.
 final class BulkCraft {
     interface Assembler {
@@ -47,6 +49,10 @@ final class BulkCraft {
         // While planning the order of crafts: includes what is set aside but not used yet.
         long present;
         int stockedOrder = -1;
+        // What one of it leaves in the grid. See leaves().
+        boolean asked;
+        Kind left;
+        int leftCount;
 
         Kind(ItemStack stack, ToolWear wear, boolean goods) {
             this.stack = stack.copyWithCount(1);
@@ -90,6 +96,7 @@ final class BulkCraft {
         final List<Run> crafts = new ArrayList<>();
         final Kind output;
         final long yield;
+        final Map<Kind, Long> sides;
         final PlannerAmount times;
         // Only for loops: one batch per recipe.
         final GrowthLoops.Lap<Kind> lap;
@@ -101,6 +108,7 @@ final class BulkCraft {
         Batch(BulkPlanner.Step<Kind> step, GrowthLoops.Lap<Kind> lap) {
             output = step.recipe().output();
             yield = step.recipe().yield();
+            sides = step.recipe().sides();
             times = step.times();
             this.lap = lap;
         }
@@ -151,10 +159,16 @@ final class BulkCraft {
     // Orders this small are checked for loops right away.
     private static final int MAX_QUICK_LOOKUPS = 256;
     private GrowthLoops<Kind> loops;
+    // Every answer of the recipe book to the first planner.
+    private Map<BulkPlanner.Input<Kind>, List<BulkPlanner.Recipe<Kind>>> known;
+    // Replaces the plan if only all of it at once works out.
+    private List<BulkPlanner.Step<Kind>> whole;
     private Future<BulkPlanner.Status> pending;
     private volatile boolean cancelled;
     // Whether something was left out that the backtracking planner could still use.
     private boolean omitted;
+    // What the ingredients looked at so far accept.
+    private final List<Predicate<Kind>> wanted = new ArrayList<>();
 
     private BulkCraft(CraftNetwork.Request request, ServerRecipeIndex index, ServerLevel level,
                       Predicate<Recipe<?>> supported, Predicate<Recipe<?>> bulkSupported,
@@ -204,9 +218,19 @@ final class BulkCraft {
         return craft;
     }
 
-    private BulkPlanner<Kind> planner(BulkPlanner.Book<Kind> book) {
-        var target = rootLap == null ? root : rootLap.recipe();
-        return new BulkPlanner<>(book, amounts, target, request.target().ceilDiv(PlannerAmount.of(target.yield())));
+    private BulkPlanner.Recipe<Kind> target() { return rootLap == null ? root : rootLap.recipe(); }
+
+    private BulkPlanner<Kind> planner(BulkPlanner.Book<Kind> book) { return planner(book, amounts, target(), request.target().ceilDiv(PlannerAmount.of(target().yield()))); }
+
+    private BulkPlanner<Kind> planner(BulkPlanner.Book<Kind> book, Map<Kind, Long> stock, BulkPlanner.Recipe<Kind> target, PlannerAmount times) {
+        var picky = new BulkPlanner.Book<Kind>() {
+            @Override
+            public List<BulkPlanner.Recipe<Kind>> producing(BulkPlanner.Input<Kind> input) { return book.producing(input); }
+
+            @Override
+            public boolean picked(BulkPlanner.Recipe<Kind> recipe) { return recipe.id() instanceof net.minecraft.resources.ResourceLocation id && preferred.contains(id); }
+        };
+        return new BulkPlanner<>(picky, stock, target, times);
     }
 
     /** Easy orders are answered at once. The others move to a worker when the time is up. */
@@ -236,7 +260,7 @@ final class BulkCraft {
         if (cancelled || status == BulkPlanner.Status.SUCCESS && !planner.makeshift()) return status;
         // Loops can be costly to solve, so only if nothing else works.
         if (loops == null && !findLoops()) return status;
-        if (!loops.find(() -> { if (cancelled) throw new InterruptedException("Crafting was cancelled"); })) return status;
+        if (!loops.find(this::check)) return start(status);
         laps.putAll(loops.laps());
         var first = planner;
         var firstLap = rootLap;
@@ -247,20 +271,39 @@ final class BulkCraft {
         // No other planner knows loops, so the first answer still holds if this one fails.
         planner = first;
         rootLap = firstLap;
-        return status;
+        return start(status);
+    }
+
+    private void check() throws InterruptedException {
+        if (cancelled) throw new InterruptedException("Crafting was cancelled");
+    }
+
+    /** The last resort: a small order with loops goes to their solver as a whole. */
+    private BulkPlanner.Status start(BulkPlanner.Status status) throws InterruptedException {
+        if (status == BulkPlanner.Status.SUCCESS || !loops.gains()) return status;
+        var order = new LoopOrder<>(known(), root, request.target(), amounts);
+        whole = order.fits() ? order.solve(this::check) : null;
+        if (whole == null) return status;
+        rootLap = null;
+        return BulkPlanner.Status.SUCCESS;
     }
 
     private boolean findLoops() {
+        loops = new GrowthLoops<>(known(), root, amounts);
+        return loops.possible();
+    }
+
+    private Map<BulkPlanner.Input<Kind>, List<BulkPlanner.Recipe<Kind>>> known() {
+        if (known != null) return known;
         // By instance, but in a fixed order. See GrowthLoops.
-        var known = new Reference2ObjectLinkedOpenHashMap<>(planner.known());
+        known = new Reference2ObjectLinkedOpenHashMap<>(planner.known());
         if (rootLap != null) {
             int[] outside = rootLap.parts().get(0).outside();
             for (int i = 0; i < outside.length; i++) if (outside[i] >= 0) {
                 known.put(root.inputs().get(i), known.getOrDefault(rootLap.recipe().inputs().get(outside[i]), List.of()));
             }
         }
-        loops = new GrowthLoops<>(known, root, amounts);
-        return loops.possible();
+        return known;
     }
 
     private BulkPlanner.Status search() {
@@ -272,7 +315,13 @@ final class BulkCraft {
     }
 
     /** After MISSING: true if no other planner can find a way either. */
-    boolean conclusive() { return !omitted; }
+    boolean conclusive() {
+        if (omitted) return false;
+        for (var known : List.copyOf(kinds.values())) for (Kind kind : List.copyOf(known)) {
+            if (kind.left != null && wanted.stream().anyMatch(each -> each.test(kind.left))) return false;
+        }
+        return true;
+    }
 
     void cancel() {
         cancelled = true;
@@ -313,7 +362,7 @@ final class BulkCraft {
         Kind goods = new Kind(output, null, true);
         kinds.get(output.getItem()).add(goods);
         // Another id, since the same recipe may also have to make tools for this order.
-        var result = new BulkPlanner.Recipe<>((Object) List.of(recipe.id()), goods, output.getCount(), recipe.inputs());
+        var result = new BulkPlanner.Recipe<>((Object) List.of(recipe.id()), goods, output.getCount(), recipe.inputs(), recipe.sides());
         sources.put(result, sources.get(recipe));
         return result;
     }
@@ -347,7 +396,18 @@ final class BulkCraft {
             inputs.add(new BulkPlanner.Input<>(group.options(), amounts[inputs.size()], group));
         }
         Kind made = kind(output);
-        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), made, Math.min(MAX_USES, made.amount(output)), List.copyOf(inputs));
+        var sides = new LinkedHashMap<Kind, Long>();
+        for (var input : inputs) {
+            var left = new HashSet<Kind>();
+            for (Kind option : input.options()) left.add(leaves(option));
+            if (left.isEmpty() || left.size() == 1 && left.contains(null)) continue;
+            // It is only foretold if it does not depend on the choice.
+            Kind side = left.iterator().next();
+            int count = left.size() > 1 ? 0 : input.options().stream().mapToInt(option -> option.leftCount).min().orElse(0);
+            if (count == 0 || side == made) omitted = true;
+            else sides.merge(side, (long) count * input.amount(), Long::sum);
+        }
+        var result = new BulkPlanner.Recipe<>((Object) recipe.getId(), made, Math.min(MAX_USES, made.amount(output)), List.copyOf(inputs), sides);
         sources.put(result, new Source(recipe, slots));
         return result;
     }
@@ -360,6 +420,25 @@ final class BulkCraft {
 
     static boolean consumed(ItemStack stack) {
         return !stack.isDamageableItem() && !stack.hasCraftingRemainingItem();
+    }
+
+    /** What is left of an ingredient which turns into something else when used, or null. Asks the item, like ToolWear. */
+    private Kind leaves(Kind kind) {
+        if (kind.asked) return kind.left;
+        kind.asked = true;
+        ItemStack left = kind.goods || kind.wear != null ? ItemStack.EMPTY : left(kind.stack);
+        if (left.isEmpty()) return null;
+        Kind other = kind(left);
+        if (other == kind || other.wear != null) return null;
+        kind.leftCount = left.getCount();
+        return kind.left = other;
+    }
+
+    /** What a craft leaves of something that is no tool. Empty if that cannot be foretold. */
+    static ItemStack left(ItemStack used) {
+        if (consumed(used) || used.isDamageableItem()) return ItemStack.EMPTY;
+        ItemStack left = used.copyWithCount(1).getCraftingRemainingItem();
+        return left.isDamageableItem() || !ItemStack.matches(left, used.copyWithCount(1).getCraftingRemainingItem()) ? ItemStack.EMPTY : left;
     }
 
     private Group group(Ingredient ingredient, CraftNetwork.Hint hint, int node, boolean crafting) {
@@ -395,6 +474,14 @@ final class BulkCraft {
             }
         }
         var ordered = new ArrayList<>(routes.values());
+        // It may also be left over from something else in the order. But nothing is made only for what it leaves.
+        if (crafting) {
+            for (Kind kind : List.copyOf(stocked)) {
+                Kind left = leaves(kind);
+                if (left != null && accepts(ingredient, hint, left, true)) options.add(left);
+            }
+            wanted.add(kind -> accepts(ingredient, hint, kind, true));
+        }
         ordered.sort(Comparator.comparing(route -> route.node() < 0 && !preferred.contains(route.recipe().getId())));
         return new Group(List.copyOf(options), hint, ordered);
     }
@@ -457,10 +544,10 @@ final class BulkCraft {
         routes.put(route.recipe(), route);
     }
 
-    // Only crafting hands tools back.
-    private static boolean accepts(Ingredient ingredient, CraftNetwork.Hint hint, Kind kind, boolean crafting) {
+    // Only crafting hands tools and containers back.
+    private boolean accepts(Ingredient ingredient, CraftNetwork.Hint hint, Kind kind, boolean crafting) {
         ItemStack stack = kind.stack;
-        return (consumed(stack) || crafting && kind.wear != null) && (hint.item() < 0 || hint.item() == Item.getId(stack.getItem())) && ingredient.test(stack);
+        return (consumed(stack) || crafting && (kind.wear != null || leaves(kind) != null)) && (hint.item() < 0 || hint.item() == Item.getId(stack.getItem())) && ingredient.test(stack);
     }
 
     private Deque<CraftPlanner.Operation> output;
@@ -470,27 +557,39 @@ final class BulkCraft {
 
     // False when a recipe does not behave as planned or the order is too long. The output may then be partial.
     boolean emit(Deque<CraftPlanner.Operation> output, Assembler assembler) {
-        if (planner.steps().size() > MAX_STEPS) return false;
         var held = new IdentityHashMap<Kind, Long>();
         for (var known : kinds.values()) for (Kind kind : known) held.put(kind, kind.held);
+        // The planner does not know that loops need their seed, so a cheaper plan may use it up.
+        return emit(output, assembler, held) || planner.revert() && emit(output, assembler, held);
+    }
+
+    private boolean emit(Deque<CraftPlanner.Operation> output, Assembler assembler, Map<Kind, Long> held) {
+        if (whole == null && planner.length() > MAX_STEPS) return false;
+        targets.clear();
+        held.forEach((kind, count) -> {
+            kind.held = count;
+            kind.makers.clear();
+            kind.loops.clear();
+        });
         var batches = unroll(assembler);
         if (batches == null) return false;
         for (Batch batch : batches) {
             batch.output.makers.add(batch);
+            batch.sides.keySet().forEach(kind -> kind.makers.add(batch));
             if (batch.lap != null) batch.lap.seed().keySet().forEach(kind -> kind.loops.add(batch));
         }
         // Make intermediates only when the next targets need them. The more targets at a time the faster, as long
         // as everything fits into the inventory.
-        Batch root = batches.get(batches.size() - 1);
+        if (targets.isEmpty()) return false;
         Deque<CraftPlanner.Operation> best = null;
         long least = Long.MAX_VALUE;
-        for (long size = root.times.longValueSaturated(); ; size = (size - 1) / 4 + 1) {
-            boolean pulled = pullAll(batches, held, List.of(root), size);
+        for (long size = targets.stream().mapToLong(each -> each.times.longValueSaturated()).max().orElse(1); ; size = (size - 1) / 4 + 1) {
+            boolean pulled = pullAll(batches, held, targets, size);
             if (pulled && peak < least) {
                 least = peak;
                 best = this.output;
             }
-            if (least <= MAX_SLOTS || size == 1 || this.output.size() > MAX_OPERATIONS || portions(root, size) > MAX_PORTIONS) break;
+            if (least <= MAX_SLOTS || size == 1 || this.output.size() > MAX_OPERATIONS || portions(targets, size) > MAX_PORTIONS) break;
         }
         if (best == null) {
             // Rare: the shortcut borrowed something a later step relied on. Completion order works unless a loop
@@ -504,7 +603,7 @@ final class BulkCraft {
 
     // Totals are exact, but what is held at any one time has to fit into a long. False asks for smaller portions.
     private boolean pullAll(List<Batch> batches, Map<Kind, Long> held, List<Batch> wanted, long size) {
-        for (Batch batch : wanted) if (portions(batch, size) > MAX_PORTIONS) return false;
+        if (portions(wanted, size) > MAX_PORTIONS) return false;
         restart(batches, held);
         try {
             for (Batch batch : wanted) while (batch.left.signum() > 0) {
@@ -516,8 +615,10 @@ final class BulkCraft {
         }
     }
 
-    private static long portions(Batch batch, long size) {
-        return batch.times.ceilDiv(PlannerAmount.of(size)).longValueSaturated();
+    private static long portions(List<Batch> wanted, long size) {
+        long sum = 0;
+        for (Batch batch : wanted) sum += Math.min(MAX_PORTIONS + 1L, batch.times.ceilDiv(PlannerAmount.of(size)).longValueSaturated());
+        return sum;
     }
 
     private void restart(List<Batch> batches, Map<Kind, Long> held) {
@@ -541,10 +642,13 @@ final class BulkCraft {
         peak = Math.max(peak, slots);
     }
 
+    // The ordered recipe, in several parts if others need what is left over from it.
+    private final List<Batch> targets = new ArrayList<>();
+
     private List<Batch> unroll(Assembler assembler) {
         var batches = new ArrayList<Batch>();
-        for (var step : planner.steps()) {
-            boolean target = batches.size() == planner.steps().size() - 1;
+        for (var step : whole != null ? whole : planner.steps()) {
+            boolean target = step.recipe() == target();
             var lap = laps.get(step.recipe());
             Batch batch;
             if (lap == null) batch = unroll(step, target, assembler);
@@ -566,6 +670,7 @@ final class BulkCraft {
             }
             if (batch == null) return null;
             batches.add(batch);
+            if (target) targets.add(batch);
         }
         return batches;
     }
@@ -638,6 +743,12 @@ final class BulkCraft {
                 long made = Math.multiplyExact(count, batch.yield);
                 batch.output.held = Math.addExact(batch.output.held, made);
                 store(batch.output, made);
+                for (var input : run.inputs.entrySet()) if (input.getKey().left != null) {
+                    Kind left = input.getKey().left;
+                    long back = Math.multiplyExact(count, (long) input.getValue() * input.getKey().leftCount);
+                    left.held = Math.addExact(left.held, back);
+                    store(left, back);
+                }
                 // Copies can only be used once they are made.
                 boolean merge = last == run.craft && !run.inputs.containsKey(batch.output)
                     && output.getLast().times() <= Long.MAX_VALUE - count;
@@ -671,7 +782,8 @@ final class BulkCraft {
             }
             if (maker == null) return false;
             long left = maker.left.longValueSaturated();
-            long needed = maker.output == kind ? (missing - 1) / maker.yield + 1 : left;
+            long each = maker.output == kind ? maker.yield : maker.sides.getOrDefault(kind, 0L);
+            long needed = each > 0 ? (missing - 1) / each + 1 : left;
             if (!pull(maker, Math.min(needed, left))) return false;
         }
         kind.held -= amount;

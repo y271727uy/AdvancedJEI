@@ -105,6 +105,8 @@
   "advancedjei.recipe_tree.stats.stock": "In stock",
   "advancedjei.recipe_tree.stats.outputs": "All outputs",
   "advancedjei.recipe_tree.stats.leftovers": "Surplus & byproducts",
+  "advancedjei.recipe_tree.chance_notice": "This recipe has chance-based outputs",
+  "advancedjei.recipe_tree.stats.chance_hint": "Totals do not account for output chances.",
   "advancedjei.recipe_tree.stats.plan": "Planned crafts",
   "advancedjei.recipe_tree.stats.pending": "Pending crafts",
   "advancedjei.recipe_tree.stats.ready": "Inputs ready",
